@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.env
+venv/
+clips/
+downloads/
+backend/clips/
+backend/downloads/
+backend/watermarks/
+backend/jobs_history.json
+*.mp4
+*.zip
+*.part
