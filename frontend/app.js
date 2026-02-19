@@ -4,6 +4,16 @@ let currentJobId = null;
 let pollTimer = null;
 let historyVisible = false;
 let hasWatermark = false;
+let pollErrorCount = 0;
+const MAX_POLL_ERRORS = 5;
+
+// ── Fetch with timeout ────────────────────────────
+function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
+    const controller = new AbortController();
+    const id = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal })
+        .finally(() => clearTimeout(id));
+}
 
 // ── DOM Helpers ───────────────────────────────────
 const $ = (sel) => document.querySelector(sel);
@@ -47,6 +57,64 @@ function showToast(msg) {
     setTimeout(() => toastEl.classList.remove("show"), 1800);
 }
 
+// ── Notification Sound & Browser Notification ─────
+function playNotifSound() {
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const notes = [
+            { freq: 523.25, start: 0,    dur: 0.15 },  // C5
+            { freq: 659.25, start: 0.15, dur: 0.15 },  // E5
+            { freq: 783.99, start: 0.30, dur: 0.25 },  // G5
+            { freq: 1046.5, start: 0.50, dur: 0.35 },  // C6 (high)
+        ];
+        notes.forEach(n => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = n.freq;
+            gain.gain.setValueAtTime(0.18, ctx.currentTime + n.start);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + n.start + n.dur);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(ctx.currentTime + n.start);
+            osc.stop(ctx.currentTime + n.start + n.dur + 0.05);
+        });
+        setTimeout(() => ctx.close(), 2000);
+    } catch (e) {
+        console.warn("Sound notification failed:", e);
+    }
+}
+
+function sendBrowserNotification(title, body) {
+    if (!("Notification" in window)) return;
+    if (Notification.permission === "granted") {
+        const n = new Notification(title, {
+            body,
+            icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>",
+            tag: "clipper-job-done",
+        });
+        n.onclick = () => { window.focus(); n.close(); };
+    } else if (Notification.permission !== "denied") {
+        Notification.requestPermission();
+    }
+}
+
+function notifyJobComplete(videoTitle, clipCount) {
+    playNotifSound();
+    sendBrowserNotification(
+        "✅ Clips Ready!",
+        `${videoTitle} — ${clipCount} clip${clipCount !== 1 ? "s" : ""} created`
+    );
+}
+
+// Request notification permission on first user interaction
+document.addEventListener("click", function _reqNotif() {
+    if ("Notification" in window && Notification.permission === "default") {
+        Notification.requestPermission();
+    }
+    document.removeEventListener("click", _reqNotif);
+}, { once: true });
+
 function copyText(text, label = "Copied!") {
     navigator.clipboard.writeText(text).then(() => showToast(label));
 }
@@ -56,6 +124,13 @@ async function startClipping() {
     const url = $("#videoUrl").value.trim();
     if (!url) { $("#videoUrl").focus(); return; }
 
+    // Basic YouTube URL validation
+    if (!/(?:youtube\.com|youtu\.be)/.test(url) && !/^[a-zA-Z0-9_-]{11}$/.test(url)) {
+        showToast("Please paste a valid YouTube URL");
+        $("#videoUrl").focus();
+        return;
+    }
+
     const numClips = parseInt($("#numClips").value);
     const clipDuration = $("#clipDuration").value;
 
@@ -63,14 +138,15 @@ async function startClipping() {
     show($("#progressSection"));
     updateStage("analyzing");
     $("#clipBtn").disabled = true;
+    $("#clipBtn").classList.add("loading");
 
     try {
         const customPrompt = $("#customPrompt").value.trim();
-        const res = await fetch(`${API}/api/clip`, {
+        const res = await fetchWithTimeout(`${API}/api/clip`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ url, num_clips: numClips, clip_duration: clipDuration, custom_prompt: customPrompt }),
-        });
+        }, 60000);
 
         const data = await res.json();
         if (data.error) throw new Error(data.error);
@@ -85,6 +161,7 @@ async function startClipping() {
 // ── Polling ───────────────────────────────────────
 function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
+    pollErrorCount = 0;
     pollTimer = setInterval(pollJob, 1200);
     pollJob();
 }
@@ -93,8 +170,11 @@ async function pollJob() {
     if (!currentJobId) return;
 
     try {
-        const res = await fetch(`${API}/api/job/${currentJobId}`);
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}`);
         const job = await res.json();
+
+        // Reset error count on successful poll
+        pollErrorCount = 0;
 
         if (job.error && job.status === "error") {
             clearInterval(pollTimer);
@@ -124,6 +204,12 @@ async function pollJob() {
                 updateStage("downloading");
                 break;
 
+            case "subtitle_preview":
+                clearInterval(pollTimer);
+                hide($("#progressSection"));
+                showSubtitlePreview(job);
+                break;
+
             case "clipping":
                 show($("#progressSection"));
                 updateStage("clipping");
@@ -135,10 +221,20 @@ async function pollJob() {
                 updateStage("complete");
                 showResults(job);
                 loadHistory();
+                // Sound + browser notification for AFK users
+                notifyJobComplete(
+                    job.video_info?.title || "Video",
+                    job.clips?.length || 0
+                );
                 break;
         }
     } catch (err) {
-        console.error("Polling error:", err);
+        pollErrorCount++;
+        console.error(`Polling error (${pollErrorCount}/${MAX_POLL_ERRORS}):`, err);
+        if (pollErrorCount >= MAX_POLL_ERRORS) {
+            clearInterval(pollTimer);
+            showError("Lost connection to server. Please check your connection and try again.");
+        }
     }
 }
 
@@ -165,7 +261,7 @@ function updateProgress(job) {
     }
 }
 
-const STAGE_ORDER = ["analyzing", "preview", "downloading", "clipping", "complete"];
+const STAGE_ORDER = ["analyzing", "preview", "downloading", "subtitle_preview", "clipping", "complete"];
 
 function updateStage(current) {
     const idx = STAGE_ORDER.indexOf(current);
@@ -183,6 +279,10 @@ function showPreview(job) {
     const section = $("#previewSection");
     const grid = $("#previewGrid");
 
+    // Clear loading state on clip button
+    $("#clipBtn").disabled = false;
+    $("#clipBtn").classList.remove("loading");
+
     if (job.video_info) {
         $("#previewVideoTitle").textContent = job.video_info.title || "";
     }
@@ -195,8 +295,9 @@ function showPreview(job) {
         item.className = "preview-item selected";
         item.dataset.clipId = clip.clip_id;
 
-        const scorePercent = clip.viral_score ? `${Math.round(clip.viral_score * 10)}%` : "";
+        const scorePercent = clip.viral_score ? `${clip.viral_score}` : (clip.score ? `${clip.score}` : "");
         const duration = fmtDuration(clip.end - clip.start);
+        const sentiment = clip.sentiment || "";
 
         item.innerHTML = `
             <div class="preview-check">
@@ -207,7 +308,8 @@ function showPreview(job) {
                 <p>${escHtml(clip.description || "")}</p>
                 <div class="preview-meta">
                     <span class="preview-tag time">${fmtTime(clip.start)} – ${fmtTime(clip.end)} (${duration})</span>
-                    ${scorePercent ? `<span class="preview-tag score">🔥 ${scorePercent} viral</span>` : ""}
+                    ${scorePercent ? `<span class="preview-tag score">🔥 ${scorePercent}/100</span>` : ""}
+                    ${sentiment ? `<span class="preview-tag">${escHtml(sentiment)}</span>` : ""}
                 </div>
             </div>
         `;
@@ -247,7 +349,19 @@ async function confirmClips() {
     const subStyle = $("#subStyle").value;
     const aspectRatio = $("#aspectRatio").value;
     const subLanguage = $("#subLanguage").value;
+    const sourceLang = $("#sourceLang")?.value || "auto";
+    const speechModel = $("#speechModel")?.value || "whisperx";
     const cropStyle = $("#cropStyle")?.value || "blur";
+    const speakerDetect = $("#speakerDetect")?.value === "on";
+    const speakerColors = speakerDetect ? getSpeakerColorsFromSettings() : {};
+    const funnyEdit = $("#funnyEdit")?.value || "off";
+    const subColorEl = $("#subColor");
+    const subColor = subColorEl && subColorEl.value !== "#ffffff" ? subColorEl.value : "";
+    const credits = $("#creditsToggle")?.value !== "off";
+    const deadAirSkip = $("#deadAirSkip")?.value === "on";
+    const curiosityLoop = $("#curiosityLoop")?.value === "on";
+    const jumpCut = $("#jumpCut")?.value === "on";
+    const emojiSubs = $("#emojiSubs")?.value === "on";
 
     if (selectedIds.length === 0) {
         showToast("Select at least one clip!");
@@ -262,7 +376,7 @@ async function confirmClips() {
     $("#progressBar").style.width = "5%";
 
     try {
-        const res = await fetch(`${API}/api/job/${currentJobId}/confirm`, {
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}/confirm`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -270,8 +384,19 @@ async function confirmClips() {
                 sub_style: subStyle,
                 aspect_ratio: aspectRatio,
                 sub_language: subLanguage,
+                source_lang: sourceLang,
+                speech_model: speechModel,
                 watermark: hasWatermark,
                 crop_style: cropStyle,
+                speaker_detect: speakerDetect,
+                speaker_colors: speakerColors,
+                funny_edit: funnyEdit,
+                sub_color: subColor,
+                credits: credits,
+                dead_air_skip: deadAirSkip,
+                curiosity_loop: curiosityLoop,
+                jump_cut: jumpCut,
+                emoji_subtitles: emojiSubs,
             }),
         });
 
@@ -281,6 +406,465 @@ async function confirmClips() {
         startPolling();
     } catch (err) {
         showError(err.message);
+    }
+}
+
+// ── Subtitle Preview (before rendering) ──────────────────────────────────────
+
+let _prevClips = [];
+let _prevActiveClip = 0;
+let _prevSpeakers = [];
+let _prevSpeakerColors = {};
+let _prevVideoReady = false;
+let _prevPlayheadRAF = null;
+let _prevDraggingBlock = null; // for future drag-resize
+
+async function showSubtitlePreview(job) {
+    show($("#subtitlePreviewSection"));
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}/subtitle_preview`);
+        const data = await res.json();
+        if (data.error) { showError(data.error); return; }
+
+        _prevClips = data.clips || [];
+        _prevSpeakers = data.speakers || [];
+        _prevSpeakerColors = data.speaker_colors || {};
+
+        // Style controls
+        if (data.sub_style) $("#prevSubStyle").value = data.sub_style;
+        if (data.sub_color) { $("#prevFontColor").value = data.sub_color; $("#prevFontColorHex").textContent = data.sub_color; }
+        if (data.stroke_color) { $("#prevStrokeColor").value = data.stroke_color; $("#prevStrokeColorHex").textContent = data.stroke_color; }
+
+        // Live colour & style → overlay
+        $("#prevFontColor").oninput   = function() { $("#prevFontColorHex").textContent = this.value; _updatePrevOverlay(); };
+        $("#prevStrokeColor").oninput = function() { $("#prevStrokeColorHex").textContent = this.value; _updatePrevOverlay(); };
+        $("#prevSubStyle").onchange   = function() { _updatePrevOverlay(); };
+
+        // Speaker panel
+        if (_prevSpeakers.length > 1 || data.speaker_detect) renderPrevSpeakerPanel();
+
+        _setupPrevVideo();
+        renderPrevClipTabs();
+
+        _prevActiveClip = 0;
+        renderPrevSubtitles();
+        _syncPrevVideoToClip();
+
+        $("#prevStatus").textContent = `${_prevClips.length} clip(s) ready for review`;
+    } catch (err) {
+        showError("Failed to load subtitle preview: " + err.message);
+    }
+}
+
+/* ── Video ── */
+function _setupPrevVideo() {
+    const video = $("#prevVideo");
+    if (!video) return;
+    video.src = `${API}/api/job/${currentJobId}/source_video`;
+    _prevVideoReady = false;
+
+    video.onloadedmetadata = () => { _prevVideoReady = true; _syncPrevVideoToClip(); };
+    video.ontimeupdate = () => { _clampPrevVideo(); _updatePrevUI(); };
+    video.onplay  = () => { _startPrevPlayheadLoop(); _updatePlayBtnIcon(true); };
+    video.onpause = () => { _stopPrevPlayheadLoop();  _updatePlayBtnIcon(false); };
+    video.onended = () => { _stopPrevPlayheadLoop();  _updatePlayBtnIcon(false); };
+}
+
+function _syncPrevVideoToClip() {
+    const video = $("#prevVideo");
+    if (!video || !_prevVideoReady || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    video.currentTime = clip.start;
+    video.pause();
+    _updatePlayBtnIcon(false);
+    const range = $("#prevVideoClipRange");
+    if (range) range.textContent = `Source ${_fmtPrevT(clip.start)} – ${_fmtPrevT(clip.end)}`;
+    // Time labels
+    const lStart = $("#prevTLabelStart"), lEnd = $("#prevTLabelEnd");
+    if (lStart) lStart.textContent = "0:00.0";
+    if (lEnd) lEnd.textContent = _fmtPrevTms(clip.duration || (clip.end - clip.start));
+    _updatePrevUI();
+}
+
+/* Clamp video playback to clip boundaries */
+function _clampPrevVideo() {
+    const video = $("#prevVideo");
+    if (!video || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    if (video.currentTime < clip.start) video.currentTime = clip.start;
+    if (video.currentTime >= clip.end - 0.05) {
+        video.pause();
+        video.currentTime = clip.end - 0.05;
+        _updatePlayBtnIcon(false);
+    }
+}
+
+/* Play / Pause toggle */
+function _togglePrevPlay() {
+    const video = $("#prevVideo");
+    if (!video || !_prevVideoReady) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    if (video.paused) {
+        // If at end, reset to start
+        if (video.currentTime >= clip.end - 0.1) video.currentTime = clip.start;
+        video.play().catch(() => {});
+    } else {
+        video.pause();
+    }
+}
+
+function _updatePlayBtnIcon(playing) {
+    const btn = $("#prevPlayBtn");
+    if (btn) btn.textContent = playing ? "⏸" : "▶";
+}
+
+/* ── Master UI update (called on every timeupdate) ── */
+function _updatePrevUI() {
+    _updatePrevTimeDisplay();
+    _updatePrevPlayhead();
+    _highlightPrevActiveChunk();
+    _updatePrevOverlay();
+}
+
+/* Time display — relative to clip start */
+function _updatePrevTimeDisplay() {
+    const video = $("#prevVideo");
+    if (!video || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const rel = Math.max(0, video.currentTime - clip.start);
+    const dur = clip.duration || (clip.end - clip.start);
+    const elCur = $("#prevVideoTime"), elDur = $("#prevClipDuration");
+    if (elCur) elCur.textContent = _fmtPrevTms(rel);
+    if (elDur) elDur.textContent = _fmtPrevTms(dur);
+}
+
+/* Playhead position on timeline */
+function _updatePrevPlayhead() {
+    const video = $("#prevVideo");
+    const ph = $("#prevPlayhead");
+    if (!video || !ph || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const dur = clip.duration || (clip.end - clip.start);
+    if (dur <= 0) return;
+    const rel = Math.max(0, video.currentTime - clip.start);
+    const pct = Math.min(100, (rel / dur) * 100);
+    ph.style.left = pct + "%";
+}
+
+/* Smooth playhead animation via RAF */
+function _startPrevPlayheadLoop() {
+    _stopPrevPlayheadLoop();
+    function tick() {
+        _updatePrevPlayhead();
+        _prevPlayheadRAF = requestAnimationFrame(tick);
+    }
+    _prevPlayheadRAF = requestAnimationFrame(tick);
+}
+function _stopPrevPlayheadLoop() {
+    if (_prevPlayheadRAF) { cancelAnimationFrame(_prevPlayheadRAF); _prevPlayheadRAF = null; }
+}
+
+/* Highlight active subtitle row & auto-scroll */
+function _highlightPrevActiveChunk() {
+    const video = $("#prevVideo");
+    if (!video || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const rel = video.currentTime - clip.start;
+    const rows = document.querySelectorAll("#prevSubList .sub-editor-row:not(.sub-editor-row-header)");
+    rows.forEach((row, i) => {
+        const c = clip.chunks[i];
+        if (c && rel >= c.start && rel <= c.end) {
+            if (!row.classList.contains("sub-row-active")) {
+                row.classList.add("sub-row-active");
+                row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+            }
+        } else {
+            row.classList.remove("sub-row-active");
+        }
+    });
+}
+
+/* Live subtitle overlay ON the video */
+function _updatePrevOverlay() {
+    const video = $("#prevVideo");
+    const el = $("#prevSubOverlay");
+    if (!video || !el || !_prevClips.length) { if (el) el.innerHTML = ""; return; }
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) { el.innerHTML = ""; return; }
+    const rel = video.currentTime - clip.start;
+    let activeText = "";
+    for (const c of clip.chunks) {
+        if (rel >= c.start && rel <= c.end) { activeText = c.text; break; }
+    }
+    if (!activeText) { el.innerHTML = ""; return; }
+    const fc = $("#prevFontColor")?.value || "#ffffff";
+    const sc = $("#prevStrokeColor")?.value || "#000000";
+    const st = $("#prevSubStyle")?.value || "bold";
+    let css = `color:${fc};-webkit-text-stroke:1.5px ${sc};text-stroke:1.5px ${sc};`;
+    if (st === "neon") css += `text-shadow:0 0 8px ${fc},0 0 20px ${fc};`;
+    if (st === "minimal") css = `color:${fc};text-shadow:1px 1px 3px rgba(0,0,0,.8);font-weight:500;`;
+    if (st === "karaoke") css += `text-shadow:0 0 6px ${fc};letter-spacing:.05em;`;
+    el.innerHTML = `<span style="${css}">${escHtml(activeText)}</span>`;
+}
+
+/* Seek to a specific chunk */
+function _seekPrevToChunk(chunkIdx) {
+    const video = $("#prevVideo");
+    if (!video || !_prevVideoReady || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip || !clip.chunks[chunkIdx]) return;
+    video.currentTime = clip.start + clip.chunks[chunkIdx].start;
+    video.play().catch(() => {});
+}
+
+/* ── Timeline ── */
+function _renderPrevTimeline() {
+    const container = $("#prevTimelineBlocks");
+    const ticksEl = $("#prevTimelineTicks");
+    if (!container || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const dur = clip.duration || (clip.end - clip.start);
+    if (dur <= 0) { container.innerHTML = ""; return; }
+
+    // Render subtitle blocks
+    container.innerHTML = clip.chunks.map((c, i) => {
+        const left = (c.start / dur) * 100;
+        const width = ((c.end - c.start) / dur) * 100;
+        const spkColor = _prevSpeakerColors[c.speaker] || "var(--accent)";
+        const label = c.text || "";
+        const shortT = `${_fmtPrevTms(c.start)} – ${_fmtPrevTms(c.end)}`;
+        return `<div class="sprev-tl-block" data-idx="${i}"
+            style="left:${left}%;width:${Math.max(width, 0.5)}%;background:${spkColor}30;border-color:${spkColor}"
+            onclick="event.stopPropagation();_seekPrevToChunk(${i})"
+            title="#${i+1} ${shortT}\n${label}">
+            <span class="sprev-tl-block-text">${escHtml(label)}</span>
+        </div>`;
+    }).join("");
+
+    // Render time ticks (every ~5 seconds, or based on duration)
+    if (ticksEl) {
+        let interval = 1;
+        if (dur > 10) interval = 2;
+        if (dur > 30) interval = 5;
+        if (dur > 60) interval = 10;
+        if (dur > 120) interval = 15;
+        if (dur > 300) interval = 30;
+        let tickHtml = "";
+        for (let t = interval; t < dur; t += interval) {
+            const pct = (t / dur) * 100;
+            tickHtml += `<div class="sprev-tl-tick" style="left:${pct}%">
+                <span class="sprev-tl-tick-label">${_fmtPrevT(t)}</span>
+            </div>`;
+        }
+        ticksEl.innerHTML = tickHtml;
+    }
+
+    // Timeline labels
+    const lStart = $("#prevTLabelStart"), lEnd = $("#prevTLabelEnd");
+    if (lStart) lStart.textContent = "0:00.0";
+    if (lEnd) lEnd.textContent = _fmtPrevTms(dur);
+
+    // Attach timeline click handler
+    const tl = $("#prevTimeline");
+    if (tl && !tl._prevClickAttached) {
+        tl.addEventListener("click", _onPrevTimelineClick);
+        tl._prevClickAttached = true;
+    }
+}
+
+function _onPrevTimelineClick(e) {
+    const tl = $("#prevTimeline");
+    const video = $("#prevVideo");
+    if (!tl || !video || !_prevVideoReady || !_prevClips.length) return;
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const rect = tl.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const dur = clip.duration || (clip.end - clip.start);
+    video.currentTime = clip.start + pct * dur;
+    _updatePrevUI();
+}
+
+/* ── Time formatting helpers ── */
+function _fmtPrevT(s) {
+    if (!s || isNaN(s)) return "0:00";
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    return `${m}:${sec.toString().padStart(2, "0")}`;
+}
+function _fmtPrevTms(s) {
+    if (!s || isNaN(s)) return "0:00.0";
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    const ds = Math.floor((s % 1) * 10);
+    return `${m}:${sec.toString().padStart(2, "0")}.${ds}`;
+}
+
+/* ── Clip Tabs ── */
+function renderPrevClipTabs() {
+    const tabs = $("#prevClipTabs");
+    if (!tabs) return;
+    tabs.innerHTML = _prevClips.map((clip, i) =>
+        `<div class="sub-preview-tab${i === _prevActiveClip ? ' active' : ''}" onclick="selectPrevClip(${i})">
+            ${escHtml(clip.title || `Clip ${i + 1}`)}
+            <span class="dim" style="margin-left:.3rem">(${clip.chunks.length})</span>
+        </div>`
+    ).join("");
+}
+
+function selectPrevClip(idx) {
+    _prevActiveClip = idx;
+    renderPrevClipTabs();
+    renderPrevSubtitles();
+    _syncPrevVideoToClip();
+}
+
+/* ── Subtitle editor list ── */
+function renderPrevSubtitles() {
+    const list = $("#prevSubList");
+    if (!_prevClips.length) { list.innerHTML = `<p class="dim" style="padding:1rem">No clips to preview.</p>`; return; }
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip || !clip.chunks.length) { list.innerHTML = `<p class="dim" style="padding:1rem">No subtitle chunks.</p>`; return; }
+
+    const showSpeaker = _prevSpeakers.length > 1;
+    const rowClass = showSpeaker ? " sub-row-with-speaker" : "";
+
+    let html = `<div class="sub-editor-row sub-editor-row-header${rowClass}">
+        <span class="sub-col-num">#</span>
+        <span class="sub-col-time">Start (s)</span>
+        <span class="sub-col-time">End (s)</span>
+        ${showSpeaker ? '<span class="sub-col-speaker">Speaker</span>' : ''}
+        <span class="sub-col-text">Text</span>
+        <span class="sub-col-del"></span>
+    </div>`;
+
+    clip.chunks.forEach((chunk, i) => {
+        const safeText = escHtml(chunk.text).replace(/"/g, "&quot;");
+        const spkColor = _prevSpeakerColors[chunk.speaker] || "#ffffff";
+        let speakerCol = "";
+        if (showSpeaker) {
+            let spkOpts = _prevSpeakers.map(s =>
+                `<option value="${escHtml(s).replace(/"/g,'&quot;')}"${s === chunk.speaker ? ' selected':''}>${escHtml(s)}</option>`
+            ).join("");
+            speakerCol = `<select class="sub-col-speaker sub-input sub-speaker-select" style="border-left:3px solid ${spkColor}" onchange="updatePrevChunk(${i},'speaker',this.value)" onclick="event.stopPropagation()">${spkOpts}</select>`;
+        }
+
+        html += `<div class="sub-editor-row sub-row-seek${rowClass}"${showSpeaker ? ` style="border-left:2px solid ${spkColor}"`:''}  onclick="_seekPrevToChunk(${i})">
+            <span class="sub-col-num">${i + 1}</span>
+            <input type="number" class="sub-col-time sub-input" value="${chunk.start}" step="0.01" min="0" max="${clip.duration}" onchange="_onPrevChunkEdit(${i},'start',this.value)" onclick="event.stopPropagation()" />
+            <input type="number" class="sub-col-time sub-input" value="${chunk.end}"   step="0.01" min="0" max="${clip.duration}" onchange="_onPrevChunkEdit(${i},'end',this.value)"   onclick="event.stopPropagation()" />
+            ${speakerCol}
+            <input type="text" class="sub-col-text sub-input" value="${safeText}" oninput="_onPrevChunkEdit(${i},'text',this.value)" onclick="event.stopPropagation()" />
+            <button class="sub-del-btn" onclick="event.stopPropagation();deletePrevChunk(${i})" title="Delete">🗑</button>
+        </div>`;
+    });
+
+    html += `<div style="padding:.6rem;text-align:center">
+        <button class="btn ghost sm" onclick="addPrevChunk()">+ Add Line</button>
+    </div>`;
+
+    list.innerHTML = html;
+    _renderPrevTimeline();
+}
+
+function _onPrevChunkEdit(idx, field, value) {
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip || idx < 0 || idx >= clip.chunks.length) return;
+    if (field === "start" || field === "end") {
+        clip.chunks[idx][field] = parseFloat(value) || 0;
+    } else {
+        clip.chunks[idx][field] = value;
+    }
+    _updatePrevOverlay();
+    _renderPrevTimeline();
+}
+
+function updatePrevChunk(idx, field, value) {
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip || idx < 0 || idx >= clip.chunks.length) return;
+    if (field === "start" || field === "end") clip.chunks[idx][field] = parseFloat(value) || 0;
+    else clip.chunks[idx][field] = value;
+    _renderPrevTimeline();
+    _updatePrevOverlay();
+}
+
+function deletePrevChunk(idx) {
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    clip.chunks.splice(idx, 1);
+    renderPrevSubtitles();
+}
+
+function addPrevChunk() {
+    const clip = _prevClips[_prevActiveClip];
+    if (!clip) return;
+    const lastEnd = clip.chunks.length > 0 ? clip.chunks[clip.chunks.length - 1].end : 0;
+    clip.chunks.push({ start: Math.round((lastEnd + 0.1) * 100) / 100, end: Math.round((lastEnd + 1.5) * 100) / 100, text: "New subtitle", speaker: _prevSpeakers[0] || "Speaker 1" });
+    renderPrevSubtitles();
+    const list = $("#prevSubList");
+    list.scrollTop = list.scrollHeight;
+}
+
+function renderPrevSpeakerPanel() {
+    const panel = $("#prevSpeakerPanel"), list = $("#prevSpeakerList");
+    if (!panel || !list) return;
+    panel.style.display = "";
+    list.innerHTML = _prevSpeakers.map(spk => {
+        const color = _prevSpeakerColors[spk] || "#ffffff";
+        const safe = escHtml(spk).replace(/"/g, "&quot;");
+        return `<div class="prev-spk-row">
+            <input type="color" value="${color}" onchange="_prevSpeakerColors['${safe}']=this.value;renderPrevSpeakerPanel();renderPrevSubtitles()" />
+            <span style="color:${color}">${escHtml(spk)}</span>
+        </div>`;
+    }).join("");
+}
+
+async function startRender() {
+    const renderBtn = $("#renderBtn");
+    if (renderBtn) renderBtn.disabled = true;
+
+    const clips = _prevClips.map(clip => ({
+        clip_index: clip.clip_index,
+        chunks: clip.chunks.filter(c => c.text && c.text.trim() && c.end > c.start)
+            .sort((a, b) => a.start - b.start),
+    }));
+
+    const body = {
+        clips,
+        sub_style: $("#prevSubStyle").value,
+        sub_color: $("#prevFontColor").value !== "#ffffff" ? $("#prevFontColor").value : "",
+        stroke_color: $("#prevStrokeColor").value !== "#000000" ? $("#prevStrokeColor").value : "",
+        speaker_colors: _prevSpeakerColors,
+    };
+
+    hide($("#subtitlePreviewSection"));
+    show($("#progressSection"));
+    updateStage("clipping");
+    $("#progressBar").style.animation = "none";
+    $("#progressBar").style.opacity = "1";
+    $("#progressBar").style.width = "5%";
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}/render`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        startPolling();
+    } catch (err) {
+        showError(err.message);
+        if (renderBtn) renderBtn.disabled = false;
     }
 }
 
@@ -309,12 +893,35 @@ function showResults(job) {
 
         const social = clip.social_title || clip.title;
         const caption = clip.caption || "";
+        const socialId = clip.social_title_id || "";
+        const captionId = clip.caption_id || "";
+
+        // Viral score badge
+        const viralScore = clip.viral_score || clip.score || 0;
+        const viralReason = clip.viral_reason || "";
+        const sentiment = clip.sentiment || "";
+        const hookText = clip.hook_text || "";
+        const contextCard = clip.context_card || "";
+        const seoDesc = clip.seo_description || "";
+        const communityPost = clip.community_post || "";
+        const nicheHashtags = (clip.niche_hashtags || []).join(" ");
+        const titleVariants = clip.title_variants || [];
+        const seoTags = (clip.seo_tags || []).join(", ");
+        const seoFile = clip.seo_file || "";
+        const engagePred = clip.engagement_prediction || {};
+        const bestTime = clip.best_posting_time || {};
+
+        let viralClass = "viral-low";
+        if (viralScore >= 80) viralClass = "viral-fire";
+        else if (viralScore >= 60) viralClass = "viral-high";
+        else if (viralScore >= 40) viralClass = "viral-mid";
 
         // Determine video aspect class from job settings
         const ar = job.aspect_ratio || "9:16";
         let videoAspect = "9/16";
         let thumbClass = "";
-        if (ar === "16:9") { videoAspect = "16/9"; thumbClass = "landscape"; }
+        if (ar === "3:4") { videoAspect = "3/4"; thumbClass = ""; }
+        else if (ar === "16:9") { videoAspect = "16/9"; thumbClass = "landscape"; }
         else if (ar === "1:1") { videoAspect = "1/1"; thumbClass = "square"; }
 
         // Build thumbnail section with A/B variants
@@ -342,8 +949,21 @@ function showResults(job) {
                 <source src="${previewUrl}" type="video/mp4">
             </video>
             <div class="clip-body">
-                <h3>${escHtml(clip.title || `Clip ${clip.clip_index}`)}</h3>
+                <div class="clip-header-row">
+                    <h3>${escHtml(clip.title || `Clip ${clip.clip_index}`)}</h3>
+                    <span class="viral-badge ${viralClass}" title="${escHtml(viralReason)}">🔥 ${viralScore}</span>
+                    ${sentiment ? `<span class="sentiment-tag">${escHtml(sentiment)}</span>` : ""}
+                </div>
                 <p class="clip-caption">${escHtml(clip.description || "")}</p>
+                ${hookText ? `<div class="hook-preview"><span class="hook-label">Hook:</span> ${escHtml(hookText)}</div>` : ""}
+                ${contextCard ? `<div class="context-card-preview"><span class="hook-label">Context:</span> ${escHtml(contextCard)}</div>` : ""}
+
+                ${(engagePred.comments_potential || bestTime.tiktok) ? `<div class="insight-row">
+                    ${engagePred.comments_potential ? `<span class="insight-chip" title="${escHtml(engagePred.predicted_hook || '')}">💬 ${engagePred.comments_potential}</span>` : ""}
+                    ${engagePred.share_potential ? `<span class="insight-chip">🔄 ${engagePred.share_potential}</span>` : ""}
+                    ${engagePred.save_potential ? `<span class="insight-chip">📌 ${engagePred.save_potential}</span>` : ""}
+                    ${bestTime.tiktok ? `<span class="insight-chip time-chip" title="TikTok: ${escHtml(bestTime.tiktok)}${bestTime.youtube ? ', YT: ' + escHtml(bestTime.youtube) : ''}">🕐 ${escHtml(bestTime.tiktok)}</span>` : ""}
+                </div>` : ""}
 
                 ${thumbHtml}
 
@@ -368,8 +988,21 @@ function showResults(job) {
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                         Download
                     </a>
-                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!')">📋 Title</button>` : ""}
-                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!')">📝 Caption</button>` : ""}
+                    <button onclick="openSubtitleEditor('${job.id}', ${clip.clip_index})" title="Edit subtitle text and timing">✏️ Edit Subs</button>
+                    ${seoFile ? `<a href="${API}/api/clip/${job.id}/${encodeURIComponent(seoFile)}/seo" class="btn ghost sm" download>📄 SEO File</a>` : ""}
+                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!')">📋 Title (EN)</button>` : ""}
+                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!')">📝 Caption (EN)</button>` : ""}
+                    ${socialId ? `<button onclick="copyText(\`${escJs(socialId)}\`, 'Judul disalin!')">📋 Judul (ID)</button>` : ""}
+                    ${captionId ? `<button onclick="copyText(\`${escJs(captionId)}\`, 'Caption disalin!')">📝 Caption (ID)</button>` : ""}
+                </div>
+
+                <!-- SEO Copy Buttons -->
+                <div class="clip-actions seo-actions">
+                    ${seoDesc ? `<button onclick="copyText(\`${escJs(seoDesc)}\`, 'Description copied!')">📝 Description</button>` : ""}
+                    ${seoTags ? `<button onclick="copyText(\`${escJs(seoTags)}\`, 'Tags copied!')">🏷 Tags</button>` : ""}
+                    ${nicheHashtags ? `<button onclick="copyText(\`${escJs(nicheHashtags)}\`, 'Hashtags copied!')">🔖 Hashtags</button>` : ""}
+                    ${communityPost ? `<button onclick="copyText(\`${escJs(communityPost)}\`, 'Community post copied!')">💬 Community Post</button>` : ""}
+                    ${titleVariants.length > 0 ? `<button onclick="copyText(\`${escJs(titleVariants.join('\\n'))}\`, 'A/B titles copied!')">🔀 A/B Titles</button>` : ""}
                 </div>
 
                 <!-- Share buttons -->
@@ -399,10 +1032,16 @@ function showResults(job) {
     show(section);
     section.scrollIntoView({ behavior: "smooth", block: "start" });
     $("#clipBtn").disabled = false;
+    $("#clipBtn").classList.remove("loading");
 }
 
 // ── Trim ──────────────────────────────────────────
+let _trimPending = {};
 async function trimClip(clipIndex, which, delta) {
+    // Debounce: prevent rapid fire on same clip
+    if (_trimPending[clipIndex]) return;
+    _trimPending[clipIndex] = true;
+
     const clip = window._currentClips?.find((c) => c.clip_index === clipIndex);
     if (!clip) return;
 
@@ -430,11 +1069,11 @@ async function trimClip(clipIndex, which, delta) {
     trimBtns?.forEach((b) => (b.disabled = true));
 
     try {
-        const res = await fetch(`${API}/api/job/${currentJobId}/trim`, {
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}/trim`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ clip_index: clipIndex, start: newStart, end: newEnd }),
-        });
+        }, 120000);
 
         const data = await res.json();
         if (data.error) {
@@ -466,6 +1105,7 @@ async function trimClip(clipIndex, which, delta) {
         if (endEl) endEl.textContent = fmtTime(clip.end);
     } finally {
         trimBtns?.forEach((b) => (b.disabled = false));
+        delete _trimPending[clipIndex];
     }
 }
 
@@ -476,7 +1116,9 @@ function shareTo(platform, clipIndex) {
 
     const title = clip.social_title || clip.title || "";
     const caption = clip.caption || "";
-    const text = `${title}\n\n${caption}`;
+    const titleId = clip.social_title_id || "";
+    const captionId = clip.caption_id || "";
+    const text = `${title}\n\n${caption}${titleId ? `\n\n--- Bahasa Indonesia ---\n${titleId}\n\n${captionId}` : ''}`;
 
     // Copy caption to clipboard first
     navigator.clipboard.writeText(text).catch(() => {});
@@ -516,7 +1158,7 @@ async function uploadWatermark(input) {
         }
         hasWatermark = true;
         $("#watermarkLabel").textContent = file.name.slice(0, 16);
-        $(".watermark-upload-btn")?.classList.add("has-file");
+        $(".wm-btn")?.classList.add("has-file");
         show($("#watermarkRemoveBtn"));
 
         // Show preview
@@ -530,12 +1172,17 @@ async function uploadWatermark(input) {
     }
 }
 
+function resetSubColor() {
+    const el = $("#subColor");
+    if (el) el.value = "#ffffff";
+}
+
 async function removeWatermark() {
     try {
         await fetch(`${API}/api/watermark`, { method: "DELETE" });
         hasWatermark = false;
         $("#watermarkLabel").textContent = "Upload Logo";
-        $(".watermark-upload-btn")?.classList.remove("has-file");
+        $(".wm-btn")?.classList.remove("has-file");
         hide($("#watermarkRemoveBtn"));
         hide($("#watermarkPreview"));
         $("#watermarkFile").value = "";
@@ -552,7 +1199,7 @@ async function checkWatermark() {
         if (data.has_watermark) {
             hasWatermark = true;
             $("#watermarkLabel").textContent = data.filename?.slice(0, 16) || "Logo";
-            $(".watermark-upload-btn")?.classList.add("has-file");
+            $(".wm-btn")?.classList.add("has-file");
             show($("#watermarkRemoveBtn"));
             const previewImg = $("#watermarkImg");
             previewImg.src = `${API}/api/watermark/preview?t=${Date.now()}`;
@@ -674,17 +1321,23 @@ function showError(msg) {
     $("#errorMessage").textContent = msg;
     show($("#errorSection"));
     $("#clipBtn").disabled = false;
+    $("#clipBtn").classList.remove("loading");
 }
 
 // ── Reset ─────────────────────────────────────────
 function resetUI() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
+    pollErrorCount = 0;
 
     hide($("#progressSection"));
     hide($("#previewSection"));
     hide($("#errorSection"));
     hide($("#resultsSection"));
+
+    // Reset button state
+    $("#clipBtn").disabled = false;
+    $("#clipBtn").classList.remove("loading");
 
     // Reset progress
     $("#progressBar").style.width = "0%";
@@ -732,4 +1385,1153 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     // Check if a watermark is already uploaded
     checkWatermark();
+    // Load saved templates
+    refreshTemplateList();
 });
+
+// ── Settings Templates (localStorage) ─────────────
+function getSettingsSnapshot() {
+    return {
+        numClips: $("#numClips").value,
+        clipDuration: $("#clipDuration").value,
+        subStyle: $("#subStyle").value,
+        aspectRatio: $("#aspectRatio").value,
+        subLanguage: $("#subLanguage").value,
+        sourceLang: $("#sourceLang")?.value || "auto",
+        cropStyle: $("#cropStyle").value,
+        speakerDetect: $("#speakerDetect").value,
+        speakerColors: getSpeakerColorsFromSettings(),
+        subColor: $("#subColor").value,
+        funnyEdit: $("#funnyEdit").value,
+        credits: $("#creditsToggle").value,
+        deadAirSkip: $("#deadAirSkip").value,
+        curiosityLoop: $("#curiosityLoop").value,
+        jumpCut: $("#jumpCut").value,
+        emojiSubs: $("#emojiSubs").value,
+        customPrompt: $("#customPrompt").value,
+    };
+}
+
+function applySettings(s) {
+    if (s.numClips) $("#numClips").value = s.numClips;
+    if (s.clipDuration) $("#clipDuration").value = s.clipDuration;
+    if (s.subStyle) $("#subStyle").value = s.subStyle;
+    if (s.aspectRatio) $("#aspectRatio").value = s.aspectRatio;
+    if (s.subLanguage) $("#subLanguage").value = s.subLanguage;
+    if (s.sourceLang && $("#sourceLang")) $("#sourceLang").value = s.sourceLang;
+    if (s.cropStyle) $("#cropStyle").value = s.cropStyle;
+    if (s.speakerDetect) $("#speakerDetect").value = s.speakerDetect;
+    toggleSpeakerColors();
+    if (s.speakerColors) {
+        const list = document.getElementById("speakerColorList");
+        if (list) {
+            list.innerHTML = "";
+            Object.entries(s.speakerColors).forEach(([label, color], i) => {
+                const row = document.createElement("div");
+                row.className = "speaker-color-row";
+                row.dataset.spk = i;
+                row.innerHTML = `<span class="spk-label">${label}</span><input type="color" class="spk-color" value="${color}" onchange="onSpeakerColorChange()" /><button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">✕</button>`;
+                list.appendChild(row);
+            });
+        }
+    }
+    if (s.subColor) $("#subColor").value = s.subColor;
+    if (s.funnyEdit) $("#funnyEdit").value = s.funnyEdit;
+    if (s.credits) $("#creditsToggle").value = s.credits;
+    if (s.deadAirSkip) $("#deadAirSkip").value = s.deadAirSkip;
+    if (s.curiosityLoop) $("#curiosityLoop").value = s.curiosityLoop;
+    if (s.jumpCut) $("#jumpCut").value = s.jumpCut;
+    if (s.emojiSubs) $("#emojiSubs").value = s.emojiSubs;
+    if (s.customPrompt !== undefined) $("#customPrompt").value = s.customPrompt;
+}
+
+function saveTemplate() {
+    const name = prompt("Template name:");
+    if (!name || !name.trim()) return;
+    const key = "clipper_templates";
+    const templates = JSON.parse(localStorage.getItem(key) || "{}");
+    templates[name.trim()] = getSettingsSnapshot();
+    localStorage.setItem(key, JSON.stringify(templates));
+    refreshTemplateList();
+    showToast(`Template "${name}" saved!`);
+}
+
+function loadTemplate(name) {
+    if (!name) return;
+    const templates = JSON.parse(localStorage.getItem("clipper_templates") || "{}");
+    const t = templates[name];
+    if (t) {
+        applySettings(t);
+        showToast(`Template "${name}" loaded`);
+    }
+    // Reset select
+    $("#templateSelect").value = "";
+}
+
+function deleteTemplate() {
+    const sel = $("#templateSelect");
+    const name = sel.value;
+    if (!name) { showToast("Select a template first"); return; }
+    const templates = JSON.parse(localStorage.getItem("clipper_templates") || "{}");
+    delete templates[name];
+    localStorage.setItem("clipper_templates", JSON.stringify(templates));
+    refreshTemplateList();
+    showToast(`Template "${name}" deleted`);
+}
+
+function refreshTemplateList() {
+    const sel = $("#templateSelect");
+    if (!sel) return;
+    const templates = JSON.parse(localStorage.getItem("clipper_templates") || "{}");
+    sel.innerHTML = '<option value="">— Load template —</option>';
+    Object.keys(templates).forEach(name => {
+        const opt = document.createElement("option");
+        opt.value = name;
+        opt.textContent = name;
+        sel.appendChild(opt);
+    });
+}
+
+// ── Trending Scanner ──────────────────────────────
+let trendingVisible = false;
+
+function toggleTrending() {
+    trendingVisible = !trendingVisible;
+    const section = $("#trendingSection");
+    const btn = $("#trendingToggle");
+    if (trendingVisible) {
+        show(section);
+        btn.classList.add("active");
+        loadTrending();
+        section.scrollIntoView({ behavior: "smooth" });
+    } else {
+        hide(section);
+        btn.classList.remove("active");
+    }
+}
+
+async function loadTrending() {
+    const grid = $("#trendingGrid");
+    grid.innerHTML = '<p class="dim">Loading trending videos...</p>';
+    try {
+        const res = await fetch(`${API}/api/trending?region=ID&count=15`);
+        const data = await res.json();
+        const videos = data.videos || [];
+        if (videos.length === 0) {
+            grid.innerHTML = '<p class="dim">No trending videos found.</p>';
+            return;
+        }
+        grid.innerHTML = "";
+        videos.forEach(v => {
+            const el = document.createElement("div");
+            el.className = "trending-item";
+            const viewsStr = v.views ? `${(v.views / 1000).toFixed(0)}K views` : "";
+            el.innerHTML = `
+                <div class="trending-info">
+                    <h4>${escHtml(v.title || "")}</h4>
+                    <p class="dim">${escHtml(v.channel || "")} ${viewsStr ? `· ${viewsStr}` : ""}</p>
+                </div>
+                <button class="btn ghost sm" onclick="useTrendingUrl('${escJs(v.url || "")}')">Clip it</button>
+            `;
+            grid.appendChild(el);
+        });
+    } catch (err) {
+        grid.innerHTML = `<p class="dim">Error loading trending: ${escHtml(err.message)}</p>`;
+    }
+}
+
+function useTrendingUrl(url) {
+    if (!url) return;
+    $("#videoUrl").value = url;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    showToast("URL pasted — click Clip it!");
+}
+
+// ── Branding Kit ──────────────────────────────────
+let brandingVisible = false;
+
+function toggleBranding() {
+    brandingVisible = !brandingVisible;
+    const section = $("#brandingSection");
+    const btn = $("#brandingToggle");
+    if (brandingVisible) {
+        show(section);
+        btn.classList.add("active");
+        loadBranding();
+        section.scrollIntoView({ behavior: "smooth" });
+    } else {
+        hide(section);
+        btn.classList.remove("active");
+    }
+}
+
+async function loadBranding() {
+    try {
+        const res = await fetch(`${API}/api/branding`);
+        const data = await res.json();
+        if (data.channel_name !== undefined) {
+            $("#brandChannelName").value = data.channel_name || "";
+            $("#brandAccentColor").value = data.accent_color || "#8b5cf6";
+            $("#brandSubColor").value = data.sub_color || "#ffffff";
+            $("#brandSubStyle").value = data.sub_style || "bold";
+            $("#brandAspectRatio").value = data.aspect_ratio || "9:16";
+            $("#brandCropStyle").value = data.crop_style || "blur";
+        }
+    } catch (err) {
+        console.error("Branding load error:", err);
+    }
+}
+
+async function saveBranding() {
+    const branding = {
+        channel_name: $("#brandChannelName").value.trim(),
+        accent_color: $("#brandAccentColor").value,
+        sub_color: $("#brandSubColor").value,
+        sub_style: $("#brandSubStyle").value,
+        aspect_ratio: $("#brandAspectRatio").value,
+        crop_style: $("#brandCropStyle").value,
+    };
+    try {
+        await fetch(`${API}/api/branding`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(branding),
+        });
+        showToast("Branding saved!");
+    } catch (err) {
+        showToast("Save failed");
+    }
+}
+
+function applyBrandingToSettings() {
+    const subColor = $("#brandSubColor")?.value;
+    const subStyle = $("#brandSubStyle")?.value;
+    const aspectRatio = $("#brandAspectRatio")?.value;
+    const cropStyle = $("#brandCropStyle")?.value;
+
+    if (subColor && subColor !== "#ffffff") $("#subColor").value = subColor;
+    if (subStyle) $("#subStyle").value = subStyle;
+    if (aspectRatio) $("#aspectRatio").value = aspectRatio;
+    if (cropStyle) $("#cropStyle").value = cropStyle;
+
+    showToast("Branding applied to settings!");
+}
+
+// ── #105 Webhook Notifications ────────────────────
+let webhookVisible = false;
+
+function toggleWebhooks() {
+    webhookVisible = !webhookVisible;
+    const section = $("#webhookSection");
+    const btn = $("#webhookToggle");
+    if (webhookVisible) {
+        show(section);
+        btn.classList.add("active");
+        loadWebhooks();
+        section.scrollIntoView({ behavior: "smooth" });
+    } else {
+        hide(section);
+        btn.classList.remove("active");
+    }
+}
+
+async function loadWebhooks() {
+    try {
+        const res = await fetch(`${API}/api/webhooks`);
+        const data = await res.json();
+        $("#webhookEnabled").value = data.enabled ? "on" : "off";
+        $("#webhookDiscord").value = data.discord_url || "";
+        $("#webhookTgToken").value = data.telegram_bot_token || "";
+        $("#webhookTgChat").value = data.telegram_chat_id || "";
+        $("#webhookCustom").value = data.custom_url || "";
+    } catch (err) {
+        console.error("Webhook load error:", err);
+    }
+}
+
+async function saveWebhooks() {
+    const config = {
+        enabled: $("#webhookEnabled").value === "on",
+        discord_url: $("#webhookDiscord").value.trim(),
+        telegram_bot_token: $("#webhookTgToken").value.trim(),
+        telegram_chat_id: $("#webhookTgChat").value.trim(),
+        custom_url: $("#webhookCustom").value.trim(),
+    };
+    try {
+        await fetch(`${API}/api/webhooks`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(config),
+        });
+        showToast("Webhooks saved!");
+    } catch (err) {
+        showToast("Save failed");
+    }
+}
+
+async function testWebhook() {
+    try {
+        showToast("Sending test…");
+        const res = await fetch(`${API}/api/webhooks/test`, { method: "POST" });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        showToast("Test notification sent!");
+    } catch (err) {
+        showToast("Test failed: " + err.message);
+    }
+}
+
+// ── #92 Smart Recap Generator ─────────────────────
+async function generateRecap() {
+    if (!currentJobId) return showToast("No active job");
+
+    const container = $("#recapContainer");
+    container.innerHTML = `<div class="card recap-card"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Generating 60s recap script…</p></div>`;
+    show(container);
+    container.scrollIntoView({ behavior: "smooth" });
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${currentJobId}/recap`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+        }, 60000);
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        const r = data.recap;
+        const keyMoments = (r.key_moments || []).map(km => `<li><strong>[${Math.round(km.timestamp)}s]</strong> ${escHtml(km.label)}</li>`).join("");
+        const bullets = (r.summary_bullets || []).map(b => `<li>${escHtml(b)}</li>`).join("");
+
+        container.innerHTML = `
+            <div class="card recap-card">
+                <div class="card-head">
+                    <h3>📝 Smart Recap</h3>
+                    <div class="head-actions">
+                        <button class="btn ghost sm" onclick="copyText(\`${escJs(r.recap_script || '')}\`, 'Script copied!')">📋 Copy Script</button>
+                        <button class="btn ghost sm" onclick="hide($('#recapContainer'))">✕</button>
+                    </div>
+                </div>
+                <div class="recap-meta">
+                    <span class="insight-chip">📝 ${r.word_count || '?'} words</span>
+                    <span class="insight-chip">⏱ ~${r.estimated_duration_seconds || '?'}s</span>
+                    <span class="insight-chip">🌐 ${r.language || '?'}</span>
+                </div>
+                <div class="recap-hook"><strong>Hook:</strong> ${escHtml(r.hook_line || '')}</div>
+                <div class="recap-script">${escHtml(r.recap_script || '')}</div>
+                ${keyMoments ? `<div class="recap-moments"><strong>Key Moments:</strong><ul>${keyMoments}</ul></div>` : ''}
+                ${bullets ? `<div class="recap-bullets"><strong>Summary:</strong><ul>${bullets}</ul></div>` : ''}
+            </div>
+        `;
+    } catch (err) {
+        container.innerHTML = `<div class="card recap-card"><p class="dim">Recap failed: ${escHtml(err.message)}</p></div>`;
+    }
+}
+
+// ── #103 Viral Pattern Analyzer ───────────────────
+let viralVisible = false;
+
+function toggleViralPatterns() {
+    viralVisible = !viralVisible;
+    const section = $("#viralSection");
+    const btn = $("#viralToggle");
+    if (viralVisible) {
+        show(section);
+        btn.classList.add("active");
+        section.scrollIntoView({ behavior: "smooth" });
+    } else {
+        hide(section);
+        btn.classList.remove("active");
+    }
+}
+
+async function analyzeViralPatterns() {
+    const loading = $("#viralLoading");
+    const results = $("#viralResults");
+    results.innerHTML = "";
+    show(loading);
+
+    // Also show the viral section if not visible
+    if (!viralVisible) toggleViralPatterns();
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/viral-patterns`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ region: "ID", count: 15 }),
+        }, 120000);
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        const a = data.analysis;
+
+        // Title patterns
+        const titlePatterns = (a.title_patterns || []).map(p => `
+            <div class="pattern-item">
+                <strong>${escHtml(p.pattern)}</strong>
+                <span class="insight-chip">${escHtml(p.frequency || '')}</span>
+                <p class="dim small">${escHtml(p.tip || '')}</p>
+                <p class="dim small" style="font-style:italic">e.g. "${escHtml(p.example || '')}"</p>
+            </div>
+        `).join("");
+
+        // Hook strategies
+        const hooks = (a.hook_strategies || []).map(h => `
+            <div class="pattern-item">
+                <strong>${escHtml(h.strategy)}</strong>
+                <span class="insight-chip">${escHtml(h.effectiveness || '')}</span>
+                <p class="dim small">Template: "${escHtml(h.template || '')}"</p>
+            </div>
+        `).join("");
+
+        // Content themes
+        const themes = (a.content_themes || []).map(t => `
+            <div class="pattern-item">
+                <strong>${escHtml(t.theme)}</strong>
+                <span class="insight-chip">Prevalence: ${escHtml(t.prevalence || '')}</span>
+                <span class="insight-chip">Saturation: ${escHtml(t.saturation || '')}</span>
+                <p class="dim small">${escHtml(t.opportunity || '')}</p>
+            </div>
+        `).join("");
+
+        // Format breakdown
+        const formats = (a.format_breakdown || []).map(f =>
+            `<span class="insight-chip">${escHtml(f.format)} ${f.percentage || '?'}% ${f.trending_direction === 'up' ? '📈' : f.trending_direction === 'down' ? '📉' : '➡️'}</span>`
+        ).join(" ");
+
+        // Recommendations
+        const recs = (a.actionable_recommendations || []).map(r => `<li>${escHtml(r)}</li>`).join("");
+
+        // Duration
+        const dur = a.duration_insights || {};
+
+        results.innerHTML = `
+            <div class="viral-analysis">
+                <div class="viral-summary">${escHtml(a.overall_trend_summary || '')}</div>
+
+                <div class="viral-section">
+                    <h4>⏱ Duration Sweet Spot</h4>
+                    <p>Target: <strong>${escHtml(dur.sweet_spot || 'N/A')}</strong></p>
+                    <p class="dim small">${escHtml(dur.recommendation || '')}</p>
+                </div>
+
+                <div class="viral-section">
+                    <h4>📊 Format Breakdown</h4>
+                    <div class="insight-row">${formats}</div>
+                </div>
+
+                <div class="viral-section">
+                    <h4>📝 Title Patterns</h4>
+                    ${titlePatterns}
+                </div>
+
+                <div class="viral-section">
+                    <h4>🎣 Hook Strategies</h4>
+                    ${hooks}
+                </div>
+
+                <div class="viral-section">
+                    <h4>🎯 Content Themes</h4>
+                    ${themes}
+                </div>
+
+                <div class="viral-section">
+                    <h4>🚀 Actionable Recommendations</h4>
+                    <ul>${recs}</ul>
+                </div>
+            </div>
+        `;
+    } catch (err) {
+        results.innerHTML = `<p class="dim">Analysis failed: ${escHtml(err.message)}</p>`;
+    } finally {
+        hide(loading);
+    }
+}
+
+// ── #102 Niche Gap Finder ─────────────────────────
+let nicheVisible = false;
+
+function toggleNicheGap() {
+    nicheVisible = !nicheVisible;
+    const section = $("#nicheSection");
+    const btn = $("#nicheToggle");
+    if (nicheVisible) {
+        show(section);
+        btn.classList.add("active");
+        section.scrollIntoView({ behavior: "smooth" });
+    } else {
+        hide(section);
+        btn.classList.remove("active");
+    }
+}
+
+async function findNicheGaps() {
+    const niche = $("#nicheInput").value.trim();
+    if (!niche) return showToast("Enter a niche first!");
+
+    const competitors = $("#nicheCompetitors").value.trim();
+    const loading = $("#nicheLoading");
+    const results = $("#nicheResults");
+    results.innerHTML = "";
+    show(loading);
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/niche-gaps`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                niche,
+                competitors: competitors ? competitors.split(",").map(c => c.trim()) : [],
+            }),
+        }, 120000);
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+
+        const a = data.analysis;
+
+        // Content gaps
+        const gaps = (a.content_gaps || []).map(g => `
+            <div class="pattern-item">
+                <div class="gap-header">
+                    <strong>${escHtml(g.topic)}</strong>
+                    <span class="viral-badge ${g.opportunity_score >= 80 ? 'viral-fire' : g.opportunity_score >= 60 ? 'viral-high' : 'viral-mid'}">🎯 ${g.opportunity_score}</span>
+                </div>
+                <p class="dim small">${escHtml(g.reasoning || '')}</p>
+                ${(g.suggested_titles || []).map(t => `<p class="dim small" style="font-style:italic">"${escHtml(t)}"</p>`).join("")}
+            </div>
+        `).join("");
+
+        // Viral angles
+        const angles = (a.viral_angles || []).map(v => `
+            <div class="pattern-item">
+                <strong>${escHtml(v.angle)}</strong>
+                <span class="insight-chip">${escHtml(v.viral_potential || '')}</span>
+                <span class="insight-chip">${escHtml(v.format || '')}</span>
+                <p class="dim small" style="font-style:italic">"${escHtml(v.example_title || '')}"</p>
+            </div>
+        `).join("");
+
+        // Keywords
+        const keywords = (a.low_competition_keywords || []).map(k => `
+            <div class="pattern-item">
+                <strong>"${escHtml(k.keyword)}"</strong>
+                <span class="insight-chip">Demand: ${escHtml(k.estimated_demand || '')}</span>
+                <span class="insight-chip">Competition: ${escHtml(k.competition || '')}</span>
+                <p class="dim small">${escHtml(k.suggested_video || '')}</p>
+            </div>
+        `).join("");
+
+        // Underserved audiences
+        const audiences = (a.underserved_audiences || []).map(u => `
+            <div class="pattern-item">
+                <strong>${escHtml(u.segment)}</strong>
+                <span class="insight-chip">${escHtml(u.size_estimate || '')}</span>
+                <p class="dim small">${escHtml(u.content_idea || '')}</p>
+            </div>
+        `).join("");
+
+        // Trending subtopics
+        const subtopics = (a.trending_subtopics || []).map(s => `
+            <span class="insight-chip">${escHtml(s.subtopic)} ${s.growth_direction === 'rising' ? '📈' : s.growth_direction === 'declining' ? '📉' : '➡️'}</span>
+        `).join(" ");
+
+        results.innerHTML = `
+            <div class="niche-analysis">
+                <div class="viral-summary">${escHtml(a.overall_assessment || '')}</div>
+
+                <div class="viral-section">
+                    <h4>📈 Trending Subtopics</h4>
+                    <div class="insight-row">${subtopics}</div>
+                </div>
+
+                <div class="viral-section">
+                    <h4>🎯 Content Gaps (High Opportunity)</h4>
+                    ${gaps}
+                </div>
+
+                <div class="viral-section">
+                    <h4>🚀 Viral Angles</h4>
+                    ${angles}
+                </div>
+
+                <div class="viral-section">
+                    <h4>🔑 Low-Competition Keywords</h4>
+                    ${keywords}
+                </div>
+
+                <div class="viral-section">
+                    <h4>👥 Underserved Audiences</h4>
+                    ${audiences}
+                </div>
+            </div>
+        `;
+    } catch (err) {
+        results.innerHTML = `<p class="dim">Analysis failed: ${escHtml(err.message)}</p>`;
+    } finally {
+        hide(loading);
+    }
+}
+
+// ── Subtitle Editor ──────────────────────────────────────────────────────────
+
+let _subEditorJobId = null;
+let _subEditorClipIndex = null;
+let _subEditorChunks = [];
+let _subEditorDuration = 60;
+let _subEditorSelected = -1;
+let _subEditorRAF = null;
+let _subEditorDragging = null; // { idx, field, startX, origVal }
+let _subEditorSpeakers = [];        // ["Speaker 1", "Speaker 2", ...]
+let _subEditorSpeakerColors = {};   // { "Speaker 1": "#00ffff", ... }
+let _subEditorSpeakerDetect = false;
+
+async function openSubtitleEditor(jobId, clipIndex) {
+    _subEditorJobId = jobId;
+    _subEditorClipIndex = clipIndex;
+    _subEditorSelected = -1;
+
+    // Remove existing modal if any
+    let modal = document.getElementById("subEditorModal");
+    if (modal) modal.remove();
+
+    // Get video preview URL from existing clip card
+    const card = document.getElementById(`clip-card-${clipIndex}`);
+    const existingVideo = card?.querySelector("video source");
+    const videoSrc = existingVideo ? existingVideo.src : "";
+
+    // Create modal
+    modal = document.createElement("div");
+    modal.id = "subEditorModal";
+    modal.className = "sub-editor-modal";
+    modal.innerHTML = `
+        <div class="sub-editor-backdrop" onclick="closeSubtitleEditor()"></div>
+        <div class="sub-editor-panel">
+            <div class="sub-editor-header">
+                <h3>✏️ Edit Subtitles — Clip ${clipIndex}</h3>
+                <div class="sub-editor-head-actions">
+                    <button class="btn ghost sm" onclick="addSubtitleChunk()" title="Add a new subtitle line">+ Add Line</button>
+                    <button class="btn ghost sm" onclick="closeSubtitleEditor()">✕ Close</button>
+                </div>
+            </div>
+
+            <!-- Video preview + Timeline -->
+            <div class="sub-editor-preview">
+                <video id="subEditorVideo" class="sub-editor-video" controls preload="auto">
+                    ${videoSrc ? `<source src="${videoSrc}" type="video/mp4">` : ""}
+                </video>
+                <div class="sub-timeline-wrap">
+                    <div class="sub-timeline-time sub-timeline-time-left" id="subTimelineCurrent">0:00</div>
+                    <div class="sub-timeline" id="subTimeline" onmousedown="onTimelineMouseDown(event)">
+                        <div class="sub-timeline-bg"></div>
+                        <div id="subTimelineBlocks"></div>
+                        <div class="sub-playhead" id="subPlayhead"></div>
+                    </div>
+                    <div class="sub-timeline-time sub-timeline-time-right" id="subTimelineTotal">0:00</div>
+                </div>
+                <div class="sub-timeline-legend">
+                    <span>🎯 Click timeline to seek • Click block to select • Drag edges to adjust timing</span>
+                </div>
+            </div>
+
+            <!-- Speaker color config (shown when multi-speaker detected) -->
+            <div id="subEditorSpeakerPanel" class="sub-speaker-panel" style="display:none">
+                <div class="sub-speaker-panel-header">
+                    <span>🎤 Speaker Colors</span>
+                    <button class="btn ghost sm" onclick="addEditorSpeaker()">+ Speaker</button>
+                </div>
+                <div id="subEditorSpeakerList" class="sub-speaker-list"></div>
+            </div>
+
+            <p class="sub-editor-hint">Edit text, adjust timing, assign speaker, or delete wrong lines.</p>
+            <div id="subEditorList" class="sub-editor-list">
+                <div class="sub-editor-loading"><div class="spinner"></div><span>Loading subtitles…</span></div>
+            </div>
+            <div class="sub-editor-footer">
+                <span class="sub-editor-status" id="subEditorStatus"></span>
+                <button class="btn solid" id="subEditorSaveBtn" onclick="saveSubtitleEdits()" disabled>Save & Re-render</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    // Setup video time tracking
+    const video = document.getElementById("subEditorVideo");
+    if (video) {
+        video.addEventListener("loadedmetadata", () => {
+            const total = document.getElementById("subTimelineTotal");
+            if (total) total.textContent = fmtTimeSub(video.duration);
+        });
+        video.addEventListener("play", startPlayheadLoop);
+        video.addEventListener("pause", stopPlayheadLoop);
+        video.addEventListener("seeked", updatePlayhead);
+        video.addEventListener("ended", stopPlayheadLoop);
+    }
+
+    // Fetch subtitle data
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${jobId}/clip/${clipIndex}/subtitles`, {}, 15000);
+        const data = await res.json();
+        if (data.error) {
+            document.getElementById("subEditorList").innerHTML = `<p class="dim" style="padding:1rem">${escHtml(data.error)}</p>`;
+            return;
+        }
+        _subEditorChunks = data.chunks || [];
+        _subEditorDuration = data.duration || 60;
+        _subEditorSpeakers = data.speakers || [];
+        _subEditorSpeakerColors = data.speaker_colors || {};
+        _subEditorSpeakerDetect = data.speaker_detect || false;
+
+        // Ensure all chunks have a speaker field
+        _subEditorChunks.forEach(c => {
+            if (!c.speaker) c.speaker = _subEditorSpeakers[0] || "Speaker 1";
+        });
+
+        // If multiple speakers or speaker detect is on, show speaker panel
+        if (_subEditorSpeakers.length > 1 || _subEditorSpeakerDetect) {
+            renderEditorSpeakerPanel();
+        }
+
+        const totalEl = document.getElementById("subTimelineTotal");
+        if (totalEl) totalEl.textContent = fmtTimeSub(_subEditorDuration);
+        renderSubtitleEditor();
+        renderTimelineBlocks();
+    } catch (err) {
+        document.getElementById("subEditorList").innerHTML = `<p class="dim" style="padding:1rem">Failed to load subtitles: ${escHtml(err.message)}</p>`;
+    }
+}
+
+function fmtTimeSub(s) {
+    if (!s || isNaN(s)) return "0:00";
+    const m = Math.floor(s / 60);
+    const sec = Math.floor(s % 60);
+    const cs = Math.floor((s % 1) * 10);
+    return `${m}:${sec.toString().padStart(2, "0")}.${cs}`;
+}
+
+// ── Speaker panel in editor ──────────────────────────────────────────────────
+
+function renderEditorSpeakerPanel() {
+    const panel = document.getElementById("subEditorSpeakerPanel");
+    const list = document.getElementById("subEditorSpeakerList");
+    if (!panel || !list) return;
+    panel.style.display = "";
+
+    let html = "";
+    _subEditorSpeakers.forEach((spk) => {
+        const color = _subEditorSpeakerColors[spk] || "#ffffff";
+        const safeSpk = escHtml(spk).replace(/"/g, "&quot;");
+        html += `<div class="sub-speaker-row">
+            <input type="color" class="spk-color" value="${color}" onchange="onEditorSpeakerColorChange('${safeSpk}', this.value)" />
+            <span class="spk-label" style="color:${color}">${escHtml(spk)}</span>
+        </div>`;
+    });
+    list.innerHTML = html;
+}
+
+function onEditorSpeakerColorChange(speaker, color) {
+    _subEditorSpeakerColors[speaker] = color;
+    renderEditorSpeakerPanel();
+    renderTimelineBlocks();
+    renderSubtitleEditor();
+}
+
+function addEditorSpeaker() {
+    const nextIdx = _subEditorSpeakers.length + 1;
+    const name = `Speaker ${nextIdx}`;
+    if (_subEditorSpeakers.includes(name)) return;
+    const defaultColors = ["#00ffff", "#ffff00", "#ff88ff", "#00ff88", "#ff8800", "#0088ff", "#ff0000", "#ff0088"];
+    _subEditorSpeakers.push(name);
+    _subEditorSpeakerColors[name] = defaultColors[(nextIdx - 1) % defaultColors.length];
+    renderEditorSpeakerPanel();
+    renderSubtitleEditor();
+}
+
+function getSpeakerColor(speaker) {
+    return _subEditorSpeakerColors[speaker] || "#ffffff";
+}
+
+// ── Timeline rendering ───────────────────────────────────────────────────────
+
+function renderTimelineBlocks() {
+    const container = document.getElementById("subTimelineBlocks");
+    if (!container) return;
+
+    // Fallback colors for non-speaker mode
+    const fallbackColors = [
+        "rgba(139,92,246,.55)", "rgba(34,197,94,.50)",
+        "rgba(59,130,246,.50)", "rgba(245,158,11,.50)",
+        "rgba(236,72,153,.50)", "rgba(20,184,166,.50)",
+    ];
+
+    let html = "";
+    _subEditorChunks.forEach((chunk, i) => {
+        const left = (chunk.start / _subEditorDuration) * 100;
+        const width = ((chunk.end - chunk.start) / _subEditorDuration) * 100;
+
+        // Use speaker color if available, else cycle fallback
+        let bgColor;
+        if (chunk.speaker && _subEditorSpeakerColors[chunk.speaker]) {
+            bgColor = hexToRgba(_subEditorSpeakerColors[chunk.speaker], 0.55);
+        } else {
+            bgColor = fallbackColors[i % fallbackColors.length];
+        }
+
+        const isSelected = i === _subEditorSelected;
+        const selectedClass = isSelected ? " sub-block-selected" : "";
+        const borderColor = isSelected ? "var(--accent)" : "rgba(255,255,255,.15)";
+
+        html += `<div class="sub-timeline-block${selectedClass}" data-idx="${i}"
+            style="left:${left}%;width:${Math.max(width, 0.3)}%;background:${bgColor};border-color:${borderColor}"
+            onclick="selectSubChunk(${i})" title="#${i + 1} [${escHtml(chunk.speaker || '')}]: ${escHtml(chunk.text).replace(/"/g, '&quot;')}">
+            <div class="sub-block-handle sub-block-handle-left" onmousedown="startBlockDrag(event, ${i}, 'start')"></div>
+            <div class="sub-block-handle sub-block-handle-right" onmousedown="startBlockDrag(event, ${i}, 'end')"></div>
+        </div>`;
+    });
+    container.innerHTML = html;
+}
+
+function hexToRgba(hex, alpha) {
+    hex = hex.replace("#", "");
+    if (hex.length === 3) hex = hex.split("").map(c => c + c).join("");
+    const r = parseInt(hex.substring(0, 2), 16);
+    const g = parseInt(hex.substring(2, 4), 16);
+    const b = parseInt(hex.substring(4, 6), 16);
+    return `rgba(${r},${g},${b},${alpha})`;
+}
+
+function selectSubChunk(idx) {
+    _subEditorSelected = idx;
+    renderTimelineBlocks();
+
+    // Highlight the row in the list
+    document.querySelectorAll(".sub-editor-row").forEach(row => row.classList.remove("sub-row-active"));
+    const row = document.querySelector(`.sub-editor-row[data-idx="${idx}"]`);
+    if (row) {
+        row.classList.add("sub-row-active");
+        row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+
+    // Seek video to this subtitle's start
+    const video = document.getElementById("subEditorVideo");
+    if (video && _subEditorChunks[idx]) {
+        video.currentTime = _subEditorChunks[idx].start;
+    }
+}
+
+// ── Playhead tracking ────────────────────────────────────────────────────────
+
+function startPlayheadLoop() {
+    stopPlayheadLoop();
+    function tick() {
+        updatePlayhead();
+        _subEditorRAF = requestAnimationFrame(tick);
+    }
+    _subEditorRAF = requestAnimationFrame(tick);
+}
+
+function stopPlayheadLoop() {
+    if (_subEditorRAF) {
+        cancelAnimationFrame(_subEditorRAF);
+        _subEditorRAF = null;
+    }
+}
+
+function updatePlayhead() {
+    const video = document.getElementById("subEditorVideo");
+    const playhead = document.getElementById("subPlayhead");
+    const currentEl = document.getElementById("subTimelineCurrent");
+    if (!video || !playhead) return;
+
+    const t = video.currentTime;
+    const pct = (_subEditorDuration > 0) ? (t / _subEditorDuration) * 100 : 0;
+    playhead.style.left = `${Math.min(pct, 100)}%`;
+    if (currentEl) currentEl.textContent = fmtTimeSub(t);
+
+    // Highlight active subtitle row
+    let activeIdx = -1;
+    for (let i = 0; i < _subEditorChunks.length; i++) {
+        if (t >= _subEditorChunks[i].start && t <= _subEditorChunks[i].end) {
+            activeIdx = i;
+            break;
+        }
+    }
+    document.querySelectorAll(".sub-editor-row[data-idx]").forEach(row => {
+        const ri = parseInt(row.dataset.idx);
+        row.classList.toggle("sub-row-playing", ri === activeIdx);
+    });
+}
+
+// ── Timeline click to seek ──────────────────────────────────────────────────
+
+function onTimelineMouseDown(e) {
+    // If it's a block handle drag, don't seek
+    if (e.target.classList.contains("sub-block-handle")) return;
+    if (e.target.closest(".sub-timeline-block")) {
+        // Block click is handled by selectSubChunk
+        return;
+    }
+
+    const timeline = document.getElementById("subTimeline");
+    if (!timeline) return;
+    const rect = timeline.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const t = pct * _subEditorDuration;
+
+    const video = document.getElementById("subEditorVideo");
+    if (video) video.currentTime = t;
+    updatePlayhead();
+}
+
+// ── Block drag to adjust timing ─────────────────────────────────────────────
+
+function startBlockDrag(e, idx, field) {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const timeline = document.getElementById("subTimeline");
+    if (!timeline) return;
+    const rect = timeline.getBoundingClientRect();
+
+    _subEditorDragging = {
+        idx, field,
+        timelineLeft: rect.left,
+        timelineWidth: rect.width,
+    };
+
+    document.addEventListener("mousemove", onBlockDrag);
+    document.addEventListener("mouseup", stopBlockDrag);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+}
+
+function onBlockDrag(e) {
+    if (!_subEditorDragging) return;
+    const { idx, field, timelineLeft, timelineWidth } = _subEditorDragging;
+    const pct = Math.max(0, Math.min(1, (e.clientX - timelineLeft) / timelineWidth));
+    const newTime = Math.round(pct * _subEditorDuration * 100) / 100;
+
+    const chunk = _subEditorChunks[idx];
+    if (!chunk) return;
+
+    if (field === "start") {
+        chunk.start = Math.max(0, Math.min(newTime, chunk.end - 0.1));
+    } else {
+        chunk.end = Math.min(_subEditorDuration, Math.max(newTime, chunk.start + 0.1));
+    }
+
+    renderTimelineBlocks();
+    // Update corresponding input in the list
+    const row = document.querySelector(`.sub-editor-row[data-idx="${idx}"]`);
+    if (row) {
+        const inputs = row.querySelectorAll("input[type=number]");
+        if (inputs[0]) inputs[0].value = chunk.start;
+        if (inputs[1]) inputs[1].value = chunk.end;
+    }
+}
+
+function stopBlockDrag() {
+    _subEditorDragging = null;
+    document.removeEventListener("mousemove", onBlockDrag);
+    document.removeEventListener("mouseup", stopBlockDrag);
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+}
+
+// ── Subtitle list rendering ─────────────────────────────────────────────────
+
+function renderSubtitleEditor() {
+    const list = document.getElementById("subEditorList");
+    if (!_subEditorChunks.length) {
+        list.innerHTML = `<p class="dim" style="padding:1rem">No subtitle chunks found.</p>`;
+        return;
+    }
+
+    const showSpeaker = _subEditorSpeakers.length > 1 || _subEditorSpeakerDetect;
+
+    let html = `<div class="sub-editor-row sub-editor-row-header${showSpeaker ? ' sub-row-with-speaker' : ''}">
+        <span class="sub-col-num">#</span>
+        <span class="sub-col-time">Start (s)</span>
+        <span class="sub-col-time">End (s)</span>
+        ${showSpeaker ? '<span class="sub-col-speaker">Speaker</span>' : ''}
+        <span class="sub-col-text">Text</span>
+        <span class="sub-col-del"></span>
+    </div>`;
+
+    _subEditorChunks.forEach((chunk, i) => {
+        const safeText = escHtml(chunk.text).replace(/"/g, "&quot;");
+        const activeClass = i === _subEditorSelected ? " sub-row-active" : "";
+        const spkColor = getSpeakerColor(chunk.speaker);
+        const rowClass = showSpeaker ? " sub-row-with-speaker" : "";
+
+        let speakerCol = "";
+        if (showSpeaker) {
+            let spkOptions = _subEditorSpeakers.map(s =>
+                `<option value="${escHtml(s).replace(/"/g, '&quot;')}"${s === chunk.speaker ? ' selected' : ''}>${escHtml(s)}</option>`
+            ).join("");
+            speakerCol = `<select class="sub-col-speaker sub-input sub-speaker-select" style="border-left:3px solid ${spkColor}" onchange="updateSubChunk(${i}, 'speaker', this.value)" onclick="event.stopPropagation()">${spkOptions}</select>`;
+        }
+
+        html += `<div class="sub-editor-row${activeClass}${rowClass}" data-idx="${i}" onclick="selectSubChunk(${i})"${showSpeaker ? ` style="border-left:2px solid ${spkColor}"` : ''}>
+            <span class="sub-col-num">${i + 1}</span>
+            <input type="number" class="sub-col-time sub-input" value="${chunk.start}" step="0.1" min="0" max="${_subEditorDuration}" onchange="updateSubChunk(${i}, 'start', this.value)" onclick="event.stopPropagation()" />
+            <input type="number" class="sub-col-time sub-input" value="${chunk.end}" step="0.1" min="0" max="${_subEditorDuration}" onchange="updateSubChunk(${i}, 'end', this.value)" onclick="event.stopPropagation()" />
+            ${speakerCol}
+            <input type="text" class="sub-col-text sub-input" value="${safeText}" onchange="updateSubChunk(${i}, 'text', this.value)" onclick="event.stopPropagation()" />
+            <button class="sub-del-btn" onclick="event.stopPropagation();deleteSubChunk(${i})" title="Delete this line">🗑</button>
+        </div>`;
+    });
+
+    list.innerHTML = html;
+    document.getElementById("subEditorSaveBtn").disabled = false;
+}
+
+function updateSubChunk(idx, field, value) {
+    if (idx < 0 || idx >= _subEditorChunks.length) return;
+    if (field === "start" || field === "end") {
+        _subEditorChunks[idx][field] = parseFloat(value) || 0;
+    } else {
+        _subEditorChunks[idx][field] = value;
+    }
+    renderTimelineBlocks();
+}
+
+function deleteSubChunk(idx) {
+    _subEditorChunks.splice(idx, 1);
+    if (_subEditorSelected >= _subEditorChunks.length) _subEditorSelected = -1;
+    renderSubtitleEditor();
+    renderTimelineBlocks();
+}
+
+function addSubtitleChunk() {
+    const lastEnd = _subEditorChunks.length > 0
+        ? _subEditorChunks[_subEditorChunks.length - 1].end
+        : 0;
+    const defaultSpeaker = _subEditorSpeakers[0] || "Speaker 1";
+    _subEditorChunks.push({
+        start: Math.round((lastEnd + 0.1) * 100) / 100,
+        end: Math.round((lastEnd + 1.5) * 100) / 100,
+        text: "New subtitle",
+        speaker: defaultSpeaker,
+    });
+    renderSubtitleEditor();
+    renderTimelineBlocks();
+    // Scroll to bottom
+    const list = document.getElementById("subEditorList");
+    list.scrollTop = list.scrollHeight;
+}
+
+function closeSubtitleEditor() {
+    stopPlayheadLoop();
+    const modal = document.getElementById("subEditorModal");
+    if (modal) modal.remove();
+    _subEditorChunks = [];
+    _subEditorSelected = -1;
+    _subEditorSpeakers = [];
+    _subEditorSpeakerColors = {};
+}
+
+async function saveSubtitleEdits() {
+    const saveBtn = document.getElementById("subEditorSaveBtn");
+    const status = document.getElementById("subEditorStatus");
+    saveBtn.disabled = true;
+    status.textContent = "Re-rendering clip with edited subtitles…";
+    status.className = "sub-editor-status active";
+
+    // Filter out empty text and sort by start time
+    const chunks = _subEditorChunks
+        .filter(c => c.text && c.text.trim() && c.end > c.start)
+        .sort((a, b) => a.start - b.start);
+
+    if (!chunks.length) {
+        status.textContent = "No valid subtitle lines to save.";
+        status.className = "sub-editor-status error";
+        saveBtn.disabled = false;
+        return;
+    }
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${_subEditorJobId}/clip/${_subEditorClipIndex}/subtitles`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                chunks,
+                speaker_colors: _subEditorSpeakerColors,
+            }),
+        }, 180000);
+
+        const data = await res.json();
+        if (data.error) {
+            status.textContent = `Error: ${data.error}`;
+            status.className = "sub-editor-status error";
+            saveBtn.disabled = false;
+            return;
+        }
+
+        status.textContent = "✅ Subtitles saved & clip re-rendered!";
+        status.className = "sub-editor-status success";
+
+        // Refresh video in the clip card
+        const clip = data.clip;
+        if (clip) {
+            const card = document.getElementById(`clip-card-${_subEditorClipIndex}`);
+            if (card) {
+                const video = card.querySelector("video");
+                if (video) {
+                    const previewUrl = `${API}/api/clip/${_subEditorJobId}/${encodeURIComponent(clip.filename)}/preview?t=${Date.now()}`;
+                    video.src = previewUrl;
+                    video.load();
+                }
+            }
+            const stored = window._currentClips?.find(c => c.clip_index === _subEditorClipIndex);
+            if (stored) stored.filename = clip.filename;
+        }
+
+        showToast("Subtitles updated!");
+        setTimeout(() => closeSubtitleEditor(), 1500);
+    } catch (err) {
+        status.textContent = `Error: ${err.message}`;
+        status.className = "sub-editor-status error";
+        saveBtn.disabled = false;
+    }
+}
+
+// ── Settings: Speaker Color Panel ────────────────────────────────────────────
+
+function toggleSpeakerColors() {
+    const sel = document.getElementById("speakerDetect");
+    const panel = document.getElementById("speakerColorPanel");
+    if (!sel || !panel) return;
+    panel.style.display = sel.value === "on" ? "" : "none";
+}
+
+function addSpeakerSlot() {
+    const list = document.getElementById("speakerColorList");
+    if (!list) return;
+    const count = list.querySelectorAll(".speaker-color-row").length;
+    if (count >= 8) return; // max 8 speakers
+    const defaultColors = ["#00ffff", "#ffff00", "#ff88ff", "#00ff88", "#ff8800", "#0088ff", "#ff0000", "#ff0088"];
+    const color = defaultColors[count % defaultColors.length];
+    const row = document.createElement("div");
+    row.className = "speaker-color-row";
+    row.dataset.spk = count;
+    row.innerHTML = `
+        <span class="spk-label">Speaker ${count + 1}</span>
+        <input type="color" class="spk-color" value="${color}" onchange="onSpeakerColorChange()" />
+        <button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">✕</button>
+    `;
+    list.appendChild(row);
+}
+
+function onSpeakerColorChange() {
+    // Settings panel color change — just updates the inputs, collected at submit time
+}
+
+function getSpeakerColorsFromSettings() {
+    const rows = document.querySelectorAll("#speakerColorList .speaker-color-row");
+    const colors = {};
+    rows.forEach((row, i) => {
+        const label = row.querySelector(".spk-label")?.textContent?.trim() || `Speaker ${i + 1}`;
+        const color = row.querySelector(".spk-color")?.value || "#ffffff";
+        colors[label] = color;
+    });
+    return colors;
+}

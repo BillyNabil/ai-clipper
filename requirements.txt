@@ -4,3 +4,5 @@ google-genai>=1.0
 yt-dlp>=2024.0
 youtube-transcript-api>=1.0.0
 python-dotenv>=1.0
+whisperx>=3.0.0
+faster-whisper>=1.0.0

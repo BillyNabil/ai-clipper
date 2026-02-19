@@ -3,234 +3,557 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Clipper</title>
+    <meta name="description" content="AI-powered video clipper — paste a YouTube link, find the best moments, download viral clips with subtitles." />
+    <meta name="theme-color" content="#0e0e10" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>" />
+    <title>Clipper — AI Video Clipper</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+
     <header>
-        <div class="logo">
-            <div class="logo-icon">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <polygon points="23 7 16 12 23 17 23 7" />
-                    <rect x="1" y="5" width="15" height="14" rx="2" ry="2" />
-                </svg>
-            </div>
-            <span class="logo-text">AI Clipper</span>
-        </div>
+        <a href="/" class="brand">
+            <svg class="brand-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/>
+                <line x1="8.5" y1="7" x2="18" y2="16"/><line x1="8.5" y1="17" x2="18" y2="8"/>
+            </svg>
+            <span>clipper</span>
+        </a>
         <nav>
-            <a href="#" onclick="toggleHistory()" id="historyToggle">History</a>
-            <a href="#how-it-works">How it works</a>
+            <button class="nav-btn" onclick="toggleTrending()" id="trendingToggle">Trending</button>
+            <button class="nav-btn" onclick="toggleViralPatterns()" id="viralToggle">Viral Patterns</button>
+            <button class="nav-btn" onclick="toggleNicheGap()" id="nicheToggle">Niche Gap</button>
+            <button class="nav-btn" onclick="toggleWebhooks()" id="webhookToggle">Webhooks</button>
+            <button class="nav-btn" onclick="toggleBranding()" id="brandingToggle">Branding</button>
+            <button class="nav-btn" onclick="toggleHistory()" id="historyToggle">History</button>
+            <a class="nav-btn" href="#how-it-works">How it works</a>
         </nav>
     </header>
 
     <main>
-        <!-- Hero -->
+
         <section class="hero">
-            <div class="badge">✦ Powered by AI</div>
-            <h1>Turn Long Videos into <span class="gradient-text">Viral Clips</span></h1>
-            <p class="subtitle">Paste a YouTube link and let AI find the most engaging moments.</p>
+            <h1>Clip the best moments<br>from any video.</h1>
+            <p class="hero-sub">Paste a YouTube link, pick the moments, download.</p>
         </section>
 
-        <!-- Input Card -->
-        <section class="input-card">
-            <div class="input-row">
-                <div class="input-icon">
-                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M19.615 3.184c-3.604-.246-11.631-.245-15.23 0C.488 3.45.029 5.804 0 12c.029 6.185.484 8.549 4.385 8.816 3.6.245 11.626.246 15.23 0C23.512 20.55 23.971 18.196 24 12c-.029-6.185-.484-8.549-4.385-8.816zM9 16V8l8 4-8 4z"/></svg>
-                </div>
-                <input type="url" id="videoUrl" placeholder="Paste YouTube URL..." autocomplete="off" />
-                <button id="clipBtn" onclick="startClipping()">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/><line x1="8.12" y1="8.12" x2="12" y2="12"/></svg>
-                    <span>Clip It</span>
+        <!-- Workspace -->
+        <section class="workspace">
+            <div class="url-bar">
+                <input type="url" id="videoUrl" placeholder="Paste a YouTube URL…" autocomplete="off" spellcheck="false" aria-label="YouTube video URL" />
+                <button id="clipBtn" onclick="startClipping()" aria-label="Start clipping">
+                    <span>Clip it</span>
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
                 </button>
             </div>
-            <div class="options-row">
-                <div class="option">
-                    <label for="numClips">Clips</label>
-                    <select id="numClips">
-                        <option value="1">1 clip</option>
-                        <option value="3">3 clips</option>
-                        <option value="5" selected>5 clips</option>
-                        <option value="8">8 clips</option>
-                        <option value="10">10 clips</option>
-                    </select>
-                </div>
-                <div class="option">
-                    <label for="clipDuration">Duration</label>
-                    <select id="clipDuration">
-                        <option value="15-30">Short (15–30s)</option>
-                        <option value="30-60" selected>Medium (30–60s)</option>
-                        <option value="60-120">Long (1–2 min)</option>
-                        <option value="120-180">Extra (2–3 min)</option>
-                        <option value="180-300">Max (3–5 min)</option>
-                        <option value="30-90">Auto (30–90s)</option>
-                    </select>
-                </div>
-                <div class="option">
-                    <label for="subStyle">Subtitle</label>
-                    <select id="subStyle">
-                        <option value="bold" selected>Bold Pop</option>
-                        <option value="minimal">Minimal</option>
-                        <option value="neon">Neon Glow</option>
-                        <option value="karaoke">Karaoke</option>
-                        <option value="none">No Subtitle</option>
-                    </select>
-                </div>
-            </div>
-            <div class="options-row" style="margin-top:.6rem">
-                <div class="option">
-                    <label for="aspectRatio">Aspect Ratio</label>
-                    <select id="aspectRatio">
-                        <option value="9:16" selected>9:16 Portrait</option>
-                        <option value="16:9">16:9 Landscape</option>
-                        <option value="1:1">1:1 Square</option>
-                    </select>
-                </div>
-                <div class="option">
-                    <label for="subLanguage">Sub Language</label>
-                    <select id="subLanguage">
-                        <option value="original" selected>Original</option>
-                        <option value="en">English</option>
-                        <option value="id">Indonesian</option>
-                        <option value="es">Spanish</option>
-                        <option value="fr">French</option>
-                        <option value="de">German</option>
-                        <option value="pt">Portuguese</option>
-                        <option value="ja">Japanese</option>
-                        <option value="ko">Korean</option>
-                        <option value="zh">Chinese</option>
-                        <option value="hi">Hindi</option>
-                        <option value="ar">Arabic</option>
-                        <option value="ru">Russian</option>
-                    </select>
-                </div>
-                <div class="option watermark-option">
-                    <label>Watermark</label>
-                    <div class="watermark-row">
-                        <label class="watermark-upload-btn" for="watermarkFile">
-                            <span id="watermarkLabel">Upload Logo</span>
-                            <input type="file" id="watermarkFile" accept=".png,.jpg,.jpeg,.webp" onchange="uploadWatermark(this)" hidden />
-                        </label>
-                        <button class="watermark-remove hidden" id="watermarkRemoveBtn" onclick="removeWatermark()" title="Remove">✕</button>
+
+            <details class="settings-wrap" open>
+                <summary class="settings-toggle">Settings</summary>
+                <div class="settings-grid">
+                    <label class="field"><span>Clips</span>
+                        <select id="numClips">
+                            <option value="1">1</option><option value="3">3</option>
+                            <option value="5" selected>5</option><option value="8">8</option><option value="10">10</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Duration</span>
+                        <select id="clipDuration">
+                            <option value="15-30">Short 15–30s</option>
+                            <option value="30-60" selected>Medium 30–60s</option>
+                            <option value="60-120">Long 1–2 min</option>
+                            <option value="120-180">Extra 2–3 min</option>
+                            <option value="180-300">Max 3–5 min</option>
+                            <option value="30-90">Auto 30–90s</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Subtitle</span>
+                        <select id="subStyle">
+                            <option value="bold" selected>Bold Pop</option>
+                            <option value="minimal">Minimal</option>
+                            <option value="neon">Neon Glow</option>
+                            <option value="karaoke">Karaoke</option>
+                            <option value="none">None</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Ratio</span>
+                        <select id="aspectRatio">
+                            <option value="9:16" selected>9 : 16</option>
+                            <option value="3:4">3 : 4</option>
+                            <option value="16:9">16 : 9</option>
+                            <option value="1:1">1 : 1</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Sub language</span>
+                        <select id="subLanguage">
+                            <option value="original" selected>Original</option>
+                            <option value="en">English</option>
+                            <option value="id">Indonesian</option>
+                            <option value="es">Spanish</option>
+                            <option value="fr">French</option>
+                            <option value="de">German</option>
+                            <option value="pt">Portuguese</option>
+                            <option value="ja">Japanese</option>
+                            <option value="ko">Korean</option>
+                            <option value="zh">Chinese</option>
+                            <option value="hi">Hindi</option>
+                            <option value="ar">Arabic</option>
+                            <option value="ru">Russian</option>
+                            <option value="th">Thai</option>
+                            <option value="vi">Vietnamese</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Source lang</span>
+                        <select id="sourceLang">
+                            <option value="auto" selected>Auto Detect</option>
+                            <option value="en">English</option>
+                            <option value="id">Indonesian</option>
+                            <option value="es">Spanish</option>
+                            <option value="fr">French</option>
+                            <option value="de">German</option>
+                            <option value="pt">Portuguese</option>
+                            <option value="ja">Japanese</option>
+                            <option value="ko">Korean</option>
+                            <option value="zh">Chinese</option>
+                            <option value="hi">Hindi</option>
+                            <option value="ar">Arabic</option>
+                            <option value="ru">Russian</option>
+                            <option value="th">Thai</option>
+                            <option value="vi">Vietnamese</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Speech Model</span>
+                        <select id="speechModel">
+                            <option value="whisperx" selected>WhisperX (Precise)</option>
+                            <option value="faster_whisper">Faster-Whisper (Large-v3)</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Crop</span>
+                        <select id="cropStyle">
+                            <option value="blur" selected>Blur BG</option>
+                            <option value="zoom_blur">Zoom</option>
+                            <option value="smart_crop">Smart (Face)</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Speaker colors</span>
+                        <select id="speakerDetect" onchange="toggleSpeakerColors()">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <div id="speakerColorPanel" class="speaker-color-panel" style="display:none;">
+                        <div class="speaker-color-header">
+                            <span>Speaker Colors</span>
+                            <button class="btn ghost sm" onclick="addSpeakerSlot()" title="Add speaker">+</button>
+                        </div>
+                        <div id="speakerColorList" class="speaker-color-list">
+                            <div class="speaker-color-row" data-spk="0">
+                                <span class="spk-label">Speaker 1</span>
+                                <input type="color" class="spk-color" value="#00ffff" onchange="onSpeakerColorChange()" />
+                            </div>
+                            <div class="speaker-color-row" data-spk="1">
+                                <span class="spk-label">Speaker 2</span>
+                                <input type="color" class="spk-color" value="#ffff00" onchange="onSpeakerColorChange()" />
+                            </div>
+                        </div>
                     </div>
-                    <div id="watermarkPreview" class="watermark-preview hidden">
-                        <img id="watermarkImg" alt="watermark" />
+                    <div class="field color-field">
+                        <span>Sub color</span>
+                        <div class="color-row">
+                            <input type="color" id="subColor" value="#ffffff" />
+                            <button class="color-reset" id="colorResetBtn" onclick="resetSubColor()" title="Reset to default">↺</button>
+                        </div>
+                    </div>
+                    <label class="field"><span>Funny edits</span>
+                        <select id="funnyEdit">
+                            <option value="off" selected>Off</option>
+                            <option value="subtle">Subtle</option>
+                            <option value="medium">Medium</option>
+                            <option value="heavy">Heavy</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Credits</span>
+                        <select id="creditsToggle">
+                            <option value="on" selected>On</option>
+                            <option value="off">Off</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Dead air skip</span>
+                        <select id="deadAirSkip">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Curiosity loop</span>
+                        <select id="curiosityLoop">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Jump cut</span>
+                        <select id="jumpCut">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Emoji subs</span>
+                        <select id="emojiSubs">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <div class="field watermark-field">
+                        <span>Watermark</span>
+                        <div class="wm-row">
+                            <label class="wm-btn" for="watermarkFile">
+                                <span id="watermarkLabel">Upload logo</span>
+                                <input type="file" id="watermarkFile" accept=".png,.jpg,.jpeg,.webp" onchange="uploadWatermark(this)" hidden />
+                            </label>
+                            <button class="wm-remove hidden" id="watermarkRemoveBtn" onclick="removeWatermark()">✕</button>
+                        </div>
+                        <div id="watermarkPreview" class="wm-preview hidden"><img id="watermarkImg" alt="wm" /></div>
                     </div>
                 </div>
-                <div class="option">
-                    <label for="cropStyle">Crop Style</label>
-                    <select id="cropStyle">
-                        <option value="blur" selected>Blur Background</option>
-                        <option value="zoom_blur">Zoom Crop</option>
-                        <option value="smart_crop">Smart Crop (AI Face)</option>
-                    </select>
-                </div>
+            </details>
+
+            <div class="prompt-row">
+                <label for="customPrompt"><span>Prompt</span> <span class="dim">optional</span></label>
+                <textarea id="customPrompt" rows="2" placeholder="e.g. Focus on funny moments, motivational quotes, controversial takes…" aria-label="Custom prompt for AI analysis"></textarea>
             </div>
-            <div class="custom-prompt-section">
-                <label for="customPrompt" class="option-label-full">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px;vertical-align:middle"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 013 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
-                    AI Instructions <span class="text-dim">(optional)</span>
-                </label>
-                <textarea id="customPrompt" placeholder="e.g., Focus only on funny moments, Find motivational quotes, Look for controversial debates, Only pick moments with high energy..." rows="2"></textarea>
+
+            <div class="template-row">
+                <span class="template-label">Templates</span>
+                <button class="btn ghost sm" onclick="saveTemplate()">💾 Save</button>
+                <select id="templateSelect" onchange="loadTemplate(this.value)">
+                    <option value="">— Load template —</option>
+                </select>
+                <button class="btn ghost sm" onclick="deleteTemplate()">🗑</button>
             </div>
         </section>
 
         <!-- Progress -->
-        <section id="progressSection" class="progress-section hidden">
-            <div class="progress-card">
-                <div class="progress-header">
+        <section id="progressSection" class="section-block hidden">
+            <div class="card">
+                <div class="prog-head">
                     <div class="spinner"></div>
                     <div>
-                        <h3 id="progressTitle">Processing your video...</h3>
-                        <p id="progressStep" class="progress-step">Initializing...</p>
+                        <p class="prog-title" id="progressTitle">Processing…</p>
+                        <p class="dim small" id="progressStep">Initializing…</p>
                     </div>
                 </div>
-                <div class="progress-bar-container">
-                    <div class="progress-bar" id="progressBar"></div>
-                </div>
-                <div class="progress-stages">
-                    <div class="stage" id="stage-analyzing"><div class="stage-dot"></div><span>Analyze</span></div>
-                    <div class="stage" id="stage-preview"><div class="stage-dot"></div><span>Preview</span></div>
-                    <div class="stage" id="stage-downloading"><div class="stage-dot"></div><span>Download</span></div>
-                    <div class="stage" id="stage-clipping"><div class="stage-dot"></div><span>Clip</span></div>
-                    <div class="stage" id="stage-complete"><div class="stage-dot"></div><span>Done</span></div>
+                <div class="bar-track"><div class="bar-fill" id="progressBar"></div></div>
+                <div class="stages">
+                    <div class="stage" id="stage-analyzing"><i></i>Analyze</div>
+                    <div class="stage" id="stage-preview"><i></i>Preview</div>
+                    <div class="stage" id="stage-downloading"><i></i>Download</div>
+                    <div class="stage" id="stage-subtitle_preview"><i></i>Subs</div>
+                    <div class="stage" id="stage-clipping"><i></i>Clip</div>
+                    <div class="stage" id="stage-complete"><i></i>Done</div>
                 </div>
             </div>
         </section>
 
-        <!-- Preview Section (clip selection before processing) -->
-        <section id="previewSection" class="preview-section hidden">
-            <div class="preview-card">
-                <div class="preview-header">
+        <!-- Subtitle Preview (before rendering) -->
+        <section id="subtitlePreviewSection" class="section-block hidden">
+            <div class="card sprev-card">
+                <!-- Header -->
+                <div class="card-head sprev-header">
                     <div>
-                        <h2>AI Found These Moments</h2>
-                        <p id="previewVideoTitle" class="video-title"></p>
+                        <h2>📝 Review &amp; Edit Subtitles</h2>
+                        <p class="dim small">Edit text, adjust timing, change colors — preview changes in real time</p>
                     </div>
-                    <div class="preview-actions">
-                        <button class="btn-secondary" onclick="selectAllPreviews(true)">Select All</button>
-                        <button class="btn-secondary" onclick="selectAllPreviews(false)">Deselect All</button>
-                        <button class="btn-primary" onclick="confirmClips()" id="confirmBtn">
-                            Process Selected
-                        </button>
+                    <div class="head-actions" style="gap:.5rem;display:flex;align-items:center">
+                        <button class="btn ghost sm" onclick="addPrevChunk()">+ Add Line</button>
+                        <button class="btn solid" onclick="startRender()" id="renderBtn">🎬 Render All Clips</button>
                     </div>
                 </div>
-                <div id="previewGrid" class="preview-grid"></div>
+
+                <!-- Clip tabs -->
+                <div class="sprev-clip-tabs" id="prevClipTabs"></div>
+
+                <!-- Main body — video on top, editor below -->
+                <div class="sprev-body">
+                    <!-- TOP: Video + timeline + controls in a row -->
+                    <div class="sprev-top-row">
+                        <!-- Video player -->
+                        <div class="sprev-video-wrap">
+                            <div class="sprev-video-container">
+                                <video id="prevVideo" class="sprev-video" preload="auto"></video>
+                                <div class="sprev-sub-overlay" id="prevSubOverlay"></div>
+                            </div>
+                            <!-- Video controls -->
+                            <div class="sprev-video-controls">
+                                <button class="sprev-play-btn" id="prevPlayBtn" onclick="_togglePrevPlay()">▶</button>
+                                <span class="sprev-time mono" id="prevVideoTime">0:00.0</span>
+                                <span class="dim">/</span>
+                                <span class="sprev-time mono" id="prevClipDuration">0:00.0</span>
+                                <span class="dim small" id="prevVideoClipRange" style="margin-left:auto"></span>
+                            </div>
+                        </div>
+
+                        <!-- Style & colour panel beside video -->
+                        <div class="sprev-style-panel">
+                            <h3 class="sprev-panel-title">🎨 Style &amp; Colors</h3>
+                            <div class="sprev-style-grid">
+                                <label class="field"><span>Style preset</span>
+                                    <select id="prevSubStyle">
+                                        <option value="bold">Bold Pop</option>
+                                        <option value="minimal">Minimal</option>
+                                        <option value="neon">Neon Glow</option>
+                                        <option value="karaoke">Karaoke</option>
+                                    </select>
+                                </label>
+                                <div class="field">
+                                    <span>Font color</span>
+                                    <div class="sprev-color-row">
+                                        <input type="color" id="prevFontColor" value="#ffffff" />
+                                        <span class="sprev-color-hex" id="prevFontColorHex">#ffffff</span>
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <span>Stroke color</span>
+                                    <div class="sprev-color-row">
+                                        <input type="color" id="prevStrokeColor" value="#000000" />
+                                        <span class="sprev-color-hex" id="prevStrokeColorHex">#000000</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div id="prevSpeakerPanel" class="sprev-speaker-panel" style="display:none">
+                                <span class="dim small" style="margin-bottom:.4rem;display:block">🎤 Speaker Colors</span>
+                                <div id="prevSpeakerList" class="sprev-speaker-list"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- TIMELINE — full width, large -->
+                    <div class="sprev-timeline-section">
+                        <div class="sprev-timeline-labels-top">
+                            <span class="dim small">🕐 Timeline — click to seek, blocks = subtitle segments</span>
+                        </div>
+                        <div class="sprev-timeline" id="prevTimeline">
+                            <div class="sprev-timeline-bg"></div>
+                            <!-- Time ticks -->
+                            <div class="sprev-timeline-ticks" id="prevTimelineTicks"></div>
+                            <div class="sprev-timeline-blocks" id="prevTimelineBlocks"></div>
+                            <div class="sprev-playhead" id="prevPlayhead"></div>
+                        </div>
+                        <div class="sprev-timeline-labels">
+                            <span id="prevTLabelStart">0:00.0</span>
+                            <span id="prevTLabelEnd">0:00.0</span>
+                        </div>
+                    </div>
+
+                    <!-- BOTTOM: Subtitle editor table — full width -->
+                    <div class="sprev-editor-section">
+                        <div class="sprev-editor-head">
+                            <span class="dim small">Edit text, adjust timing, assign speaker, or delete wrong lines. Changes preview in real time on the video above.</span>
+                        </div>
+                        <div id="prevSubList" class="sprev-sub-list"></div>
+                        <div class="sprev-footer">
+                            <span class="dim small" id="prevStatus"></span>
+                            <button class="btn solid" onclick="startRender()">🎬 Render All Clips</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Preview -->
+        <section id="previewSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <div>
+                        <h2>Select moments</h2>
+                        <p class="dim small" id="previewVideoTitle"></p>
+                    </div>
+                    <div class="head-actions">
+                        <button class="btn ghost" onclick="selectAllPreviews(true)">All</button>
+                        <button class="btn ghost" onclick="selectAllPreviews(false)">None</button>
+                        <button class="btn solid" onclick="confirmClips()" id="confirmBtn">Process selected</button>
+                    </div>
+                </div>
+                <div id="previewGrid" class="preview-list"></div>
             </div>
         </section>
 
         <!-- Error -->
-        <section id="errorSection" class="error-section hidden">
-            <div class="error-card">
-                <div class="error-icon">⚠</div>
-                <h3>Something went wrong</h3>
-                <p id="errorMessage"></p>
-                <button onclick="resetUI()" class="btn-secondary">Try Again</button>
+        <section id="errorSection" class="section-block hidden">
+            <div class="card error-card">
+                <p class="error-title">Something went wrong</p>
+                <p class="dim" id="errorMessage"></p>
+                <button class="btn ghost" onclick="resetUI()">Try again</button>
             </div>
         </section>
 
         <!-- Results -->
-        <section id="resultsSection" class="results-section hidden">
-            <div class="results-header">
+        <section id="resultsSection" class="section-block hidden">
+            <div class="card-head" style="margin-bottom:1rem">
                 <div>
-                    <h2>Your Clips Are Ready</h2>
-                    <p id="videoTitle" class="video-title"></p>
+                    <h2>Your clips</h2>
+                    <p class="dim small" id="videoTitle"></p>
                 </div>
-                <div class="results-actions">
-                    <button onclick="downloadAll()" class="btn-download-all">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                        Download All
+                <div class="head-actions">
+                    <button class="btn ghost" onclick="generateRecap()">📝 Recap</button>
+                    <button class="btn solid" onclick="downloadAll()">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M2 11v2a1 1 0 001 1h10a1 1 0 001-1v-2M8 2v9M5 8l3 3 3-3"/></svg>
+                        Download all
                     </button>
                 </div>
             </div>
-            <div id="clipsGrid" class="clips-grid"></div>
+            <div id="recapContainer" class="hidden" style="margin-bottom:1rem"></div>
+            <div id="clipsGrid" class="clips-list"></div>
         </section>
 
         <!-- History -->
-        <section id="historySection" class="history-section hidden">
-            <div class="history-header">
-                <h2>Recent Jobs</h2>
-                <button class="btn-secondary btn-sm" onclick="clearHistory()">Clear</button>
+        <section id="historySection" class="section-block hidden">
+            <div class="card-head" style="margin-bottom:.8rem">
+                <h2>History</h2>
+                <button class="btn ghost sm" onclick="clearHistory()">Clear</button>
             </div>
-            <div id="historyList" class="history-list">
-                <p class="text-dim">No history yet.</p>
+            <div id="historyList" class="history-list"><p class="dim">No history yet.</p></div>
+        </section>
+
+        <!-- Branding Kit -->
+        <section id="brandingSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <h2>🎨 Channel Branding Kit</h2>
+                    <button class="btn solid sm" onclick="saveBranding()">Save</button>
+                </div>
+                <p class="dim small" style="margin-bottom:.8rem">Set your channel identity — these settings will be auto-applied to new clips.</p>
+                <div class="settings-grid">
+                    <label class="field"><span>Channel name</span>
+                        <input type="text" id="brandChannelName" placeholder="@YourChannel" />
+                    </label>
+                    <div class="field color-field"><span>Accent color</span>
+                        <input type="color" id="brandAccentColor" value="#8b5cf6" />
+                    </div>
+                    <div class="field color-field"><span>Sub color</span>
+                        <input type="color" id="brandSubColor" value="#ffffff" />
+                    </div>
+                    <label class="field"><span>Default style</span>
+                        <select id="brandSubStyle">
+                            <option value="bold" selected>Bold Pop</option>
+                            <option value="minimal">Minimal</option>
+                            <option value="neon">Neon Glow</option>
+                            <option value="karaoke">Karaoke</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Default ratio</span>
+                        <select id="brandAspectRatio">
+                            <option value="9:16" selected>9:16</option>
+                            <option value="3:4">3:4</option>
+                            <option value="16:9">16:9</option>
+                            <option value="1:1">1:1</option>
+                        </select>
+                    </label>
+                    <label class="field"><span>Default crop</span>
+                        <select id="brandCropStyle">
+                            <option value="blur" selected>Blur BG</option>
+                            <option value="zoom_blur">Zoom</option>
+                            <option value="smart_crop">Smart</option>
+                        </select>
+                    </label>
+                </div>
+                <button class="btn ghost" onclick="applyBrandingToSettings()" style="margin-top:.6rem">Apply to current settings</button>
             </div>
         </section>
 
-        <!-- How It Works -->
-        <section id="how-it-works" class="how-it-works">
-            <h2>How It Works</h2>
-            <div class="steps">
-                <div class="step"><div class="step-num">1</div><h3>Paste URL</h3><p>Drop any YouTube link.</p></div>
-                <div class="step"><div class="step-num">2</div><h3>AI Analyzes</h3><p>AI finds viral moments.</p></div>
-                <div class="step"><div class="step-num">3</div><h3>Preview & Pick</h3><p>Choose which clips to cut.</p></div>
-                <div class="step"><div class="step-num">4</div><h3>Get Clips</h3><p>Download & share.</p></div>
+        <!-- Trending -->
+        <section id="trendingSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <h2>🔥 Trending Now</h2>
+                    <div class="head-actions">
+                        <button class="btn ghost sm" onclick="analyzeViralPatterns()">🧠 Analyze Patterns</button>
+                        <button class="btn ghost sm" onclick="loadTrending()">Refresh</button>
+                    </div>
+                </div>
+                <div id="trendingGrid" class="trending-list"></div>
             </div>
+        </section>
+
+        <!-- Viral Pattern Analyzer (#103) -->
+        <section id="viralSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <h2>🧠 Viral Pattern Analyzer</h2>
+                    <button class="btn solid sm" onclick="analyzeViralPatterns()">Analyze Trending</button>
+                </div>
+                <p class="dim small" style="margin-bottom:.8rem">AI analyzes trending videos to extract patterns, hooks, and actionable insights.</p>
+                <div id="viralLoading" class="hidden"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Analyzing viral patterns…</p></div>
+                <div id="viralResults"></div>
+            </div>
+        </section>
+
+        <!-- Niche Gap Finder (#102) -->
+        <section id="nicheSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <h2>🔍 Niche Gap Finder</h2>
+                    <button class="btn solid sm" onclick="findNicheGaps()">Find Gaps</button>
+                </div>
+                <p class="dim small" style="margin-bottom:.8rem">AI finds untapped content opportunities in your niche.</p>
+                <div class="settings-grid" style="margin-bottom:1rem">
+                    <label class="field"><span>Niche / Topic</span>
+                        <input type="text" id="nicheInput" placeholder="e.g. VTuber clips, tech reviews, cooking…" />
+                    </label>
+                    <label class="field"><span>Competitors (optional)</span>
+                        <input type="text" id="nicheCompetitors" placeholder="e.g. @Channel1, @Channel2" />
+                    </label>
+                </div>
+                <div id="nicheLoading" class="hidden"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Analyzing niche gaps…</p></div>
+                <div id="nicheResults"></div>
+            </div>
+        </section>
+
+        <!-- Webhook Notifications (#105) -->
+        <section id="webhookSection" class="section-block hidden">
+            <div class="card">
+                <div class="card-head">
+                    <h2>🔔 Webhook Notifications</h2>
+                    <button class="btn solid sm" onclick="saveWebhooks()">Save</button>
+                </div>
+                <p class="dim small" style="margin-bottom:.8rem">Get notified when clips are done processing.</p>
+                <div class="settings-grid">
+                    <label class="field"><span>Enabled</span>
+                        <select id="webhookEnabled">
+                            <option value="off" selected>Off</option>
+                            <option value="on">On</option>
+                        </select>
+                    </label>
+                    <label class="field" style="grid-column:1/-1"><span>Discord Webhook URL</span>
+                        <input type="url" id="webhookDiscord" placeholder="https://discord.com/api/webhooks/…" />
+                    </label>
+                    <label class="field"><span>Telegram Bot Token</span>
+                        <input type="text" id="webhookTgToken" placeholder="123456:ABC-DEF…" />
+                    </label>
+                    <label class="field"><span>Telegram Chat ID</span>
+                        <input type="text" id="webhookTgChat" placeholder="-1001234567890" />
+                    </label>
+                    <label class="field" style="grid-column:1/-1"><span>Custom Webhook URL</span>
+                        <input type="url" id="webhookCustom" placeholder="https://your-api.com/webhook" />
+                    </label>
+                </div>
+                <button class="btn ghost sm" onclick="testWebhook()" style="margin-top:.6rem">🧪 Send Test Notification</button>
+            </div>
+        </section>
+
+        <!-- How it works -->
+        <section id="how-it-works" class="steps-section">
+            <h2>How it works</h2>
+            <ol class="steps-row">
+                <li><em>1</em><strong>Paste</strong><span>Drop any YouTube link</span></li>
+                <li><em>2</em><strong>Analyze</strong><span>AI finds the best moments</span></li>
+                <li><em>3</em><strong>Pick</strong><span>Choose your clips</span></li>
+                <li><em>4</em><strong>Export</strong><span>Download &amp; share</span></li>
+            </ol>
         </section>
     </main>
 
-    <footer><p>Built with AI · AI Clipper © 2026</p></footer>
     <script src="app.js"></script>
 </body>
 </html>

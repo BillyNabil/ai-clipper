@@ -1,0 +1,16 @@
+{
+  "channel_name": "@BillyClipper",
+  "accent_color": "#aa1d1d",
+  "sub_color": "#ffffff",
+  "sub_style": "bold",
+  "font": "Arial Black",
+  "credits": true,
+  "watermark": false,
+  "funny_edit": "off",
+  "dead_air_skip": false,
+  "curiosity_loop": false,
+  "jump_cut": false,
+  "emoji_subtitles": false,
+  "crop_style": "blur",
+  "aspect_ratio": "16:9"
+}
