@@ -13,12 +13,60 @@ from flask import Flask, request, jsonify, send_from_directory, send_file
 from flask_cors import CORS
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types as genai_types
 from youtube_transcript_api import YouTubeTranscriptApi
 import yt_dlp
 import threading
 import time
 
 load_dotenv()
+
+# ─── Rate Limit / Anti-Ban Config ─────────────────────────────────────────────
+# Global settings to avoid YouTube detection and bans
+_RATE_LIMIT_BYTES = 5_000_000  # 5 MB/s download speed limit
+_REQUEST_DELAY = (2, 5)        # random delay (min, max) seconds between yt-dlp requests
+_last_ytdlp_call = 0.0
+
+def _rate_limit_wait():
+    """Enforce a random delay between consecutive yt-dlp requests to avoid detection."""
+    global _last_ytdlp_call
+    import random as _rnd
+    now = time.time()
+    elapsed = now - _last_ytdlp_call
+    min_delay, max_delay = _REQUEST_DELAY
+    if elapsed < min_delay:
+        wait = _rnd.uniform(min_delay - elapsed, max_delay - elapsed)
+        print(f"⏳ Rate limit: waiting {wait:.1f}s before next YouTube request...")
+        time.sleep(wait)
+    _last_ytdlp_call = time.time()
+
+def _apply_rate_limit_opts(ydl_opts: dict) -> dict:
+    """Apply anti-ban options to any yt-dlp options dict."""
+    ydl_opts.setdefault("ratelimit", _RATE_LIMIT_BYTES)
+    ydl_opts.setdefault("sleep_interval", 1)
+    ydl_opts.setdefault("max_sleep_interval", 4)
+    ydl_opts.setdefault("sleep_interval_requests", 1)
+    # Enable EJS remote component solver for YouTube n-challenge (required since 2025)
+    ydl_opts.setdefault("remote_components", {"ejs:github"})
+    # Use cookies file if available (logged-in session avoids bot detection)
+    cookies_path = os.path.join(os.path.dirname(__file__), "cookies.txt")
+    if os.path.exists(cookies_path):
+        ydl_opts["cookiefile"] = cookies_path
+    elif not ydl_opts.get("cookiesfrombrowser"):
+        # Fall back to reading cookies directly from an installed browser
+        # Set COOKIES_BROWSER=chrome (or firefox/edge/brave) in .env
+        browser = os.getenv("COOKIES_BROWSER", "").strip().lower()
+        if browser:
+            ydl_opts["cookiesfrombrowser"] = (browser,)
+            print(f"🍪 Using cookies from browser: {browser}")
+    # Randomize user-agent to look like a real browser
+    ydl_opts.setdefault("headers", {})
+    if isinstance(ydl_opts.get("headers"), dict):
+        ydl_opts["headers"].setdefault(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    return ydl_opts
 
 # ─── DNS Cache Patch ──────────────────────────────────────────────────────────
 # Cache DNS lookups in-memory so the app survives intermittent DNS failures
@@ -314,6 +362,136 @@ SPEAKER_COLORS = [
 # In-memory job store (with thread-safe lock)
 jobs = {}
 jobs_lock = threading.Lock()
+
+
+# ─── Job Persistence ─────────────────────────────────────────────────────────
+def _save_job_to_disk(job: dict):
+    """Save the full job dict as JSON inside the clips directory so it survives restarts."""
+    try:
+        job_id = job["id"]
+        job_dir = CLIPS_DIR / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        # Filter out non-serializable / internal fields
+        saveable = {k: v for k, v in job.items() if not k.startswith("_")}
+        job_file = job_dir / "job_data.json"
+        with open(job_file, "w", encoding="utf-8") as f:
+            json.dump(saveable, f, indent=2, default=str)
+    except Exception as e:
+        print(f"⚠️ Could not persist job {job.get('id', '?')} to disk: {e}")
+
+
+def _restore_job_from_disk(job_id: str) -> dict | None:
+    """Try to restore a completed job from disk (job_data.json in clips dir).
+    Returns the job dict if found, or None."""
+    job_file = CLIPS_DIR / job_id / "job_data.json"
+    if not job_file.exists():
+        return None
+    try:
+        with open(job_file, "r", encoding="utf-8") as f:
+            job = json.load(f)
+        # Restore into in-memory store so subsequent requests are fast
+        with jobs_lock:
+            jobs[job_id] = job
+        print(f"♻️ Restored job {job_id} from disk")
+        return job
+    except Exception as e:
+        print(f"⚠️ Could not restore job {job_id} from disk: {e}")
+        return None
+
+
+def _get_job(job_id: str) -> dict | None:
+    """Get a job from memory, or try to restore from disk."""
+    job = jobs.get(job_id)
+    if job:
+        return job
+    return _restore_job_from_disk(job_id)
+
+
+# ─── Startup: backfill job_data.json for existing clip folders ────────────────
+def _backfill_existing_jobs():
+    """On first startup, reconstruct job_data.json for clip folders that don't have one.
+    Uses jobs_history.json metadata + files on disk."""
+    if not CLIPS_DIR.exists():
+        return
+    history = load_job_history()
+    history_map = {h["id"]: h for h in history}
+
+    for job_dir in CLIPS_DIR.iterdir():
+        if not job_dir.is_dir():
+            continue
+        job_id = job_dir.name
+        job_file = job_dir / "job_data.json"
+        if job_file.exists():
+            continue  # already has persistent data
+
+        # Scan for clip mp4 files
+        mp4_files = sorted(job_dir.glob("clip_*.mp4"))
+        if not mp4_files:
+            continue
+
+        hist = history_map.get(job_id, {})
+        clips = []
+        for mp4 in mp4_files:
+            fname = mp4.name
+            # Extract clip index from filename like clip_1_Title.mp4
+            m = re.match(r"clip_(\d+)_(.+)\.mp4$", fname)
+            if not m:
+                continue
+            idx = int(m.group(1))
+            title = m.group(2).replace("_", " ")
+
+            clip_info = {
+                "clip_index": idx,
+                "filename": fname,
+                "title": title,
+                "thumbnail": f"clip_{idx}_thumb.jpg" if (job_dir / f"clip_{idx}_thumb.jpg").exists() else None,
+                "thumbnail_variants": [],
+                "seo_file": f"clip_{idx}_seo.txt" if (job_dir / f"clip_{idx}_seo.txt").exists() else None,
+            }
+            # Collect thumbnail variants
+            for tv in sorted(job_dir.glob(f"clip_{idx}_thumb_*.jpg")):
+                clip_info["thumbnail_variants"].append({
+                    "filename": tv.name,
+                    "timestamp": 0,
+                })
+
+            # Try to parse SEO file for extra metadata
+            seo_path = job_dir / f"clip_{idx}_seo.txt"
+            if seo_path.exists():
+                try:
+                    seo_text = seo_path.read_text(encoding="utf-8")
+                    # Extract viral score
+                    vs_m = re.search(r"Viral Score:\s*(\d+)", seo_text)
+                    if vs_m:
+                        clip_info["viral_score"] = int(vs_m.group(1))
+                    # Extract sentiment
+                    sent_m = re.search(r"Sentiment:\s*(\w+)", seo_text)
+                    if sent_m:
+                        clip_info["sentiment"] = sent_m.group(1)
+                except Exception:
+                    pass
+
+            clips.append(clip_info)
+
+        if not clips:
+            continue
+
+        job_data = {
+            "id": job_id,
+            "status": "complete",
+            "video_url": hist.get("video_url", ""),
+            "video_info": {"title": hist.get("video_title", "Unknown Video")},
+            "clips": sorted(clips, key=lambda c: c["clip_index"]),
+            "created_at": hist.get("created_at", 0),
+            "step": f"Restored: {len(clips)} clips",
+            "progress": {"current": len(clips), "total": len(clips), "percent": 100},
+        }
+        try:
+            with open(job_file, "w", encoding="utf-8") as f:
+                json.dump(job_data, f, indent=2, default=str)
+            print(f"♻️ Backfilled job_data.json for {job_id} ({len(clips)} clips)")
+        except Exception as e:
+            print(f"⚠️ Could not backfill {job_id}: {e}")
 
 
 # ─── Periodic Cleanup ────────────────────────────────────────────────────────
@@ -880,14 +1058,15 @@ def apply_curiosity_loop(input_path: str, output_path: str, teaser_duration: flo
 def scan_trending_videos(region: str = "ID", count: int = 15) -> list:
     """Fetch trending YouTube videos using yt-dlp."""
     try:
+        _rate_limit_wait()
         url = f"https://www.youtube.com/feed/trending"
-        ydl_opts = {
+        ydl_opts = _apply_rate_limit_opts({
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
             "playlist_items": f"1-{count}",
             "geo_bypass_country": region,
-        }
+        })
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             entries = info.get("entries", [])
@@ -1741,16 +1920,17 @@ def fetch_word_timestamps(video_url: str) -> list[dict] | None:
     """Fetch word-level timestamps from YouTube auto-generated captions (json3 format).
     Returns list of {word, start, end} dicts in absolute seconds, or None if unavailable.
     This provides much more accurate subtitle timing than segment-level timestamps."""
+    _rate_limit_wait()
     tmp_dir = tempfile.mkdtemp(prefix="ai_clipper_subs_")
     try:
-        ydl_opts = {
+        ydl_opts = _apply_rate_limit_opts({
             "writeautomaticsub": True,
             "subtitlesformat": "json3",
             "skip_download": True,
             "outtmpl": os.path.join(tmp_dir, "subs"),
             "quiet": True,
             "no_warnings": True,
-        }
+        })
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.extract_info(video_url, download=True)
 
@@ -1819,38 +1999,74 @@ def _get_whisperx_model():
         try:
             import whisperx
             import torch
-            _whisperx_device = "cuda" if torch.cuda.is_available() else "cpu"
+
+            # --- GPU Detection with diagnostics ---
+            cuda_available = torch.cuda.is_available()
+            print(f"🔍 PyTorch version: {torch.__version__}")
+            print(f"🔍 CUDA available: {cuda_available}")
+            if cuda_available:
+                print(f"🔍 CUDA version: {torch.version.cuda}")
+                print(f"🔍 GPU: {torch.cuda.get_device_name(0)}")
+                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                print(f"🔍 VRAM: {vram_gb:.1f} GB")
+            else:
+                print("⚠️ CUDA not available! Check that you have the CUDA version of PyTorch:")
+                print("   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121")
+                vram_gb = 0
+
+            _whisperx_device = "cuda" if cuda_available else "cpu"
             model_size = os.getenv("WHISPER_MODEL", "medium")
+
             # Auto-select compute type based on model size & VRAM
             if _whisperx_device == "cuda":
-                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3) if torch.cuda.is_available() else 0
                 if model_size.startswith("large") and vram_gb <= 10:
                     _whisperx_compute_type = "int8_float16"  # ~6GB VRAM for large
+                elif vram_gb <= 6:
+                    _whisperx_compute_type = "int8_float16"
                 else:
                     _whisperx_compute_type = "float16"
-                print(f"  GPU: {torch.cuda.get_device_name(0)}, VRAM: {vram_gb:.1f} GB")
             else:
                 _whisperx_compute_type = "int8"
+
             print(f"🔄 Loading WhisperX model '{model_size}' on {_whisperx_device} ({_whisperx_compute_type})...")
-            _whisperx_model = whisperx.load_model(model_size, _whisperx_device, compute_type=_whisperx_compute_type)
-            print(f"✅ WhisperX model loaded successfully")
+            _whisperx_model = whisperx.load_model(
+                model_size, _whisperx_device, compute_type=_whisperx_compute_type,
+                language=os.getenv("WHISPER_LANGUAGE", None)
+            )
+            if _whisperx_device == "cuda":
+                print(f"")
+                print(f"  ┌─────────────────────────────────────────────┐")
+                print(f"  │ ✅ WhisperX loaded on GPU ({torch.cuda.get_device_name(0)}) │")
+                print(f"  │    Model: {model_size}, Compute: {_whisperx_compute_type:<18} │")
+                print(f"  └─────────────────────────────────────────────┘")
+            else:
+                print(f"")
+                print(f"  ┌─────────────────────────────────────────────┐")
+                print(f"  │ ⚠️  WhisperX loaded on CPU (will be slow!)  │")
+                print(f"  │    Model: {model_size}, Compute: {_whisperx_compute_type:<18} │")
+                print(f"  └─────────────────────────────────────────────┘")
         except ImportError as ie:
             print(f"⚠️ whisperx import failed: {ie}")
             print(f"   Try: pip install whisperx")
             return None
         except Exception as e:
-            print(f"⚠️ Failed to load WhisperX model: {e}")
+            print(f"⚠️ Failed to load WhisperX model on {_whisperx_device}: {e}")
+            import traceback
+            traceback.print_exc()
             # Fallback: try CPU with int8 if CUDA failed
-            try:
-                import whisperx
-                _whisperx_device = "cpu"
-                _whisperx_compute_type = "int8"
-                model_size = os.getenv("WHISPER_MODEL", "medium")
-                print(f"🔄 Retrying WhisperX model '{model_size}' on CPU (int8)...")
-                _whisperx_model = whisperx.load_model(model_size, "cpu", compute_type="int8")
-                print(f"✅ WhisperX model loaded on CPU")
-            except Exception as e2:
-                print(f"❌ WhisperX model failed completely: {e2}")
+            if _whisperx_device == "cuda":
+                try:
+                    import whisperx
+                    _whisperx_device = "cpu"
+                    _whisperx_compute_type = "int8"
+                    model_size = os.getenv("WHISPER_MODEL", "medium")
+                    print(f"🔄 Retrying WhisperX model '{model_size}' on CPU (int8)...")
+                    _whisperx_model = whisperx.load_model(model_size, "cpu", compute_type="int8")
+                    print(f"✅ WhisperX model loaded on CPU (fallback)")
+                except Exception as e2:
+                    print(f"❌ WhisperX model failed completely: {e2}")
+                    return None
+            else:
                 return None
     return _whisperx_model
 
@@ -1974,25 +2190,53 @@ def whisper_word_timestamps(video_path: str, language: str = None) -> list[dict]
 
 # ─── Faster-Whisper (Lightweight, good for Indonesian) ────────────────────────
 _faster_whisper_model = None  # lazy-loaded singleton
+_faster_whisper_device = "cpu"  # track which device the model is on
 
 def _get_faster_whisper_model():
     """Lazy-load a faster-whisper model (CTranslate2-based, very lightweight)."""
-    global _faster_whisper_model
+    global _faster_whisper_model, _faster_whisper_device, _whisperx_model
+    import torch
+
+    cuda_available = torch.cuda.is_available()
+
+    # If model is cached on CPU but CUDA is available → reload on GPU
+    if _faster_whisper_model is not None and _faster_whisper_device == "cpu" and cuda_available:
+        print("🔄 Faster-Whisper was on CPU but GPU is available — reloading on GPU...")
+        import gc
+        del _faster_whisper_model
+        _faster_whisper_model = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
     if _faster_whisper_model is None:
+        # Free WhisperX model first to make VRAM available
+        if _whisperx_model is not None:
+            print("🧹 Freeing WhisperX model from VRAM before loading Faster-Whisper...")
+            import gc
+            del _whisperx_model
+            _whisperx_model = None
+            gc.collect()
+            if cuda_available:
+                torch.cuda.empty_cache()
+                time.sleep(1)  # let VRAM settle
+
         try:
             from faster_whisper import WhisperModel
-            import torch
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            device = "cuda" if cuda_available else "cpu"
             model_size = os.getenv("FASTER_WHISPER_MODEL", "large-v3")
 
-            if device == "cuda":
-                vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
-                print(f"  GPU: {torch.cuda.get_device_name(0)}, VRAM: {vram_gb:.1f} GB")
+            print(f"🔍 Faster-Whisper CUDA check: torch.cuda.is_available() = {cuda_available}")
+            if cuda_available:
+                gpu_name = torch.cuda.get_device_name(0)
+                vram_total = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+                vram_used = torch.cuda.memory_allocated(0) / (1024**3)
+                vram_free = vram_total - vram_used
+                print(f"  GPU: {gpu_name}, VRAM: {vram_used:.1f} / {vram_total:.1f} GB (free: {vram_free:.1f} GB)")
                 # Auto-select compute type based on VRAM
-                if vram_gb >= 8:
+                if vram_free >= 6:
                     compute_type = "float16"       # best quality, needs ~6GB for large-v3
-                elif vram_gb >= 5:
+                elif vram_free >= 4:
                     compute_type = "int8_float16"   # balanced, ~4GB for large-v3
                 else:
                     compute_type = "int8"           # minimal VRAM
@@ -2001,20 +2245,56 @@ def _get_faster_whisper_model():
 
             print(f"🔄 Loading Faster-Whisper model '{model_size}' on {device} ({compute_type})...")
             _faster_whisper_model = WhisperModel(model_size, device=device, compute_type=compute_type)
-            print(f"✅ Faster-Whisper model loaded successfully")
+            _faster_whisper_device = device
+            if device == "cuda":
+                print(f"")
+                print(f"  ┌──────────────────────────────────────────────────┐")
+                print(f"  │ ✅ Faster-Whisper loaded on GPU ({torch.cuda.get_device_name(0)}) │")
+                print(f"  │    Model: {model_size}, Compute: {compute_type:<18}      │")
+                print(f"  └──────────────────────────────────────────────────┘")
+            else:
+                print(f"")
+                print(f"  ┌──────────────────────────────────────────────────┐")
+                print(f"  │ ⚠️  Faster-Whisper loaded on CPU (will be slow!) │")
+                print(f"  │    Model: {model_size}, Compute: {compute_type:<18}      │")
+                print(f"  └──────────────────────────────────────────────────┘")
         except ImportError as ie:
             print(f"⚠️ faster-whisper import failed: {ie}")
             print(f"   Try: pip install faster-whisper")
             return None
         except Exception as e:
-            print(f"⚠️ Failed to load Faster-Whisper model: {e}")
-            # Fallback: try CPU with int8
+            print(f"⚠️ Failed to load Faster-Whisper model on {device}: {e}")
+            import traceback
+            traceback.print_exc()
+            # Retry: try CUDA with lower compute type first
+            if cuda_available:
+                for fallback_ct in ["int8_float16", "int8"]:
+                    try:
+                        from faster_whisper import WhisperModel
+                        print(f"🔄 Retrying Faster-Whisper '{model_size}' on CUDA ({fallback_ct})...")
+                        _faster_whisper_model = WhisperModel(model_size, device="cuda", compute_type=fallback_ct)
+                        _faster_whisper_device = "cuda"
+                        print(f"")
+                        print(f"  ┌──────────────────────────────────────────────────────┐")
+                        print(f"  │ ✅ Faster-Whisper loaded on GPU (fallback {fallback_ct}) │")
+                        print(f"  │    Model: {model_size:<42}  │")
+                        print(f"  └──────────────────────────────────────────────────────┘")
+                        return _faster_whisper_model
+                    except Exception:
+                        continue
+            # Final fallback: CPU with int8
             try:
                 from faster_whisper import WhisperModel
                 model_size = os.getenv("FASTER_WHISPER_MODEL", "large-v3")
                 print(f"🔄 Retrying Faster-Whisper '{model_size}' on CPU (int8)...")
                 _faster_whisper_model = WhisperModel(model_size, device="cpu", compute_type="int8")
-                print(f"✅ Faster-Whisper model loaded on CPU")
+                _faster_whisper_device = "cpu"
+                print(f"")
+                print(f"  ┌──────────────────────────────────────────────────┐")
+                print(f"  │ ⚠️  Faster-Whisper FALLBACK to CPU (will be slow) │")
+                print(f"  │    GPU load failed — using CPU int8              │")
+                print(f"  │    Model: {model_size:<37} │")
+                print(f"  └──────────────────────────────────────────────────┘")
             except Exception as e2:
                 print(f"❌ Faster-Whisper model failed completely: {e2}")
                 return None
@@ -2102,9 +2382,63 @@ def faster_whisper_word_timestamps(video_path: str, language: str = None) -> lis
         return None
 
 
+def _free_whisper_models(keep: str = None):
+    """Free GPU VRAM by unloading whisper models not currently needed.
+    keep: 'whisperx' or 'faster_whisper' — the one to keep loaded."""
+    global _whisperx_model, _faster_whisper_model
+    import gc
+    freed = False
+    if keep != "whisperx" and _whisperx_model is not None:
+        print("🧹 Freeing WhisperX model from VRAM...")
+        del _whisperx_model
+        _whisperx_model = None
+        freed = True
+    if keep != "faster_whisper" and _faster_whisper_model is not None:
+        print("🧹 Freeing Faster-Whisper model from VRAM...")
+        del _faster_whisper_model
+        _faster_whisper_model = None
+        freed = True
+    if freed:
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                print("✅ GPU memory cache cleared")
+        except Exception:
+            pass
+
+
 def get_word_timestamps(video_path: str, language: str = None, speech_model: str = "whisperx") -> list[dict] | None:
     """Dispatcher: pick the right speech recognition engine.
     speech_model: 'whisperx' (default, heavy, precise) or 'faster_whisper' (lightweight, fast)."""
+    # Free the OTHER engine's model to avoid VRAM conflicts
+    _free_whisper_models(keep=speech_model)
+
+    import torch
+    cuda_ok = torch.cuda.is_available()
+    if cuda_ok:
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        vram_used = torch.cuda.memory_allocated(0) / (1024**3)
+        vram_free = vram_gb - vram_used
+        print(f"")
+        print(f"╔══════════════════════════════════════════════════════════╗")
+        print(f"║  🟢 WHISPER RUNNING ON: GPU (CUDA)                      ║")
+        print(f"║  🎮 GPU: {gpu_name:<46} ║")
+        print(f"║  💾 VRAM: {vram_used:.1f} / {vram_gb:.1f} GB (free: {vram_free:.1f} GB) {'':>18}║")
+        print(f"║  ⚡ Engine: {speech_model:<44} ║")
+        print(f"╚══════════════════════════════════════════════════════════╝")
+    else:
+        print(f"")
+        print(f"╔══════════════════════════════════════════════════════════╗")
+        print(f"║  🔴 WHISPER RUNNING ON: CPU (SLOW!)                     ║")
+        print(f"║  ⚠️  No CUDA GPU detected — this will be very slow      ║")
+        print(f"║  💡 Install CUDA PyTorch for 10x speed boost             ║")
+        print(f"║  ⚡ Engine: {speech_model:<44} ║")
+        print(f"╚══════════════════════════════════════════════════════════╝")
+    print(f"")
+
     if speech_model == "faster_whisper":
         print(f"🔊 Using Faster-Whisper engine (lightweight)")
         return faster_whisper_word_timestamps(video_path, language=language)
@@ -2126,9 +2460,10 @@ def format_transcript_for_ai(segments: list[dict]) -> str:
 def download_audio_only(video_url: str, output_dir: str, filename_base: str) -> str:
     """Download only the audio track from a YouTube video (fast, small file).
     Returns the path to the downloaded audio file."""
+    _rate_limit_wait()
     output_template = os.path.join(output_dir, filename_base + ".%(ext)s")
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+    ydl_opts = _apply_rate_limit_opts({
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best[height<=480]/best",
         "outtmpl": output_template,
         "quiet": True,
         "no_warnings": True,
@@ -2137,7 +2472,7 @@ def download_audio_only(video_url: str, output_dir: str, filename_base: str) -> 
         "fragment_retries": 10,
         "retry_sleep_functions": {"http": lambda n: min(2 ** n, 30), "fragment": lambda n: min(2 ** n, 30)},
         "file_access_retries": 5,
-    }
+    })
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([video_url])
 
@@ -2336,7 +2671,45 @@ Return the FULL list for ALL {len(segments)} segments. No markdown, no code fenc
         return [dict(seg, speaker="Speaker 1") for seg in segments]
 
 
-def analyze_with_ai(transcript_text: str, video_title: str, num_clips: int = 5, clip_duration: str = "30-90", custom_prompt: str = "") -> list[dict]:
+def get_video_context_from_google(video_title: str, channel_name: str, video_id: str) -> str:
+    """Use Gemini with Google Search grounding to research the video, channel, and topic.
+    Returns a context string with relevant background information."""
+    try:
+        client = get_gemini_client()
+        search_query = f"""Research the following YouTube video and its creator to provide useful context:
+
+Video Title: "{video_title}"
+Channel: "{channel_name}"
+YouTube Video ID: {video_id}
+
+Please search Google and provide:
+1. **About the Creator/Channel**: Who is this person/channel? What are they known for? What's their niche/audience?
+2. **Video Context**: What is this video about? Any trending topics, events, or controversies related to it?
+3. **Audience & Niche**: What kind of audience watches this channel? What content style do they prefer?
+4. **Viral Potential**: What topics from this creator/niche tend to go viral? What are current trending topics in this space?
+5. **Clip Strategy**: Based on the creator's style and audience, what types of moments (funny, dramatic, educational, controversial) tend to perform best as short-form clips?
+
+Provide a concise but information-rich summary (max 500 words). Focus on facts that would help a clip editor choose the BEST viral moments."""
+
+        print(f"🔍 Google Grounding: Researching '{video_title}' by '{channel_name}'...")
+        response = call_gemini(
+            client,
+            contents=search_query,
+            config={
+                "temperature": 0.3,
+                "max_output_tokens": 2048,
+                "tools": [genai_types.Tool(google_search=genai_types.GoogleSearch())],
+            },
+        )
+        context = response.text.strip()
+        print(f"✅ Google Grounding: Got {len(context)} chars of context")
+        return context
+    except Exception as e:
+        print(f"⚠️ Google Grounding failed (non-fatal): {e}")
+        return ""
+
+
+def analyze_with_ai(transcript_text: str, video_title: str, num_clips: int = 5, clip_duration: str = "30-90", custom_prompt: str = "", google_context: str = "") -> list[dict]:
     """Use Gemini 2.5 Flash to analyze transcript and find the best clip moments."""
     client = get_gemini_client()
 
@@ -2352,8 +2725,19 @@ def analyze_with_ai(transcript_text: str, video_title: str, num_clips: int = 5, 
     if custom_prompt:
         custom_section = f"\nADDITIONAL USER INSTRUCTIONS (follow these carefully):\n{custom_prompt}\n"
 
-    prompt = f"""You are a world-class short-form video editor who creates viral TikTok, YouTube Shorts, and Instagram Reels content. Your job is to find the {num_clips} absolute BEST moments from this video that will hook viewers instantly.
+    # Build Google grounding context section
+    google_section = ""
+    if google_context:
+        google_section = f"""\n\n=== BACKGROUND RESEARCH (from Google) ===
+The following context was gathered from Google Search about this video and creator.
+Use this information to make BETTER clip selections — understanding the creator's style,
+audience preferences, and what tends to go viral in this niche:
 
+{google_context}
+=== END BACKGROUND RESEARCH ===\n"""
+
+    prompt = f"""You are a world-class short-form video editor who creates viral TikTok, YouTube Shorts, and Instagram Reels content. Your job is to find the {num_clips} absolute BEST moments from this video that will hook viewers instantly.
+{google_section}
 Video Title: "{video_title}"
 
 The transcript below has PRECISE timestamps in seconds format [start-end] for every line.
@@ -2374,23 +2758,42 @@ WHAT MAKES A GREAT CLIP:
 - Motivational or inspirational quotes
 - Moments where the speaker gets passionate/animated
 
+ANTI-HANGING / CONTEXT RULES (THIS IS THE MOST CRITICAL RULE):
+Viewers complain when clips feel "cut off" or "hanging". To avoid this:
+1. **NEVER start mid-sentence or mid-thought.** Always start at the BEGINNING of a topic/story/argument.
+   Include the setup/introduction so viewers understand the context.
+2. **NEVER end mid-sentence, mid-argument, or before the conclusion.** Always end AFTER:
+   - The punchline is delivered
+   - The point/argument is concluded
+   - The reaction/response is complete
+   - There is a natural pause or topic change
+3. **Include full context:** If someone asks a question, include both the question AND the full answer.
+   If someone tells a story, include the setup, buildup, AND conclusion.
+4. **Buffer rule:** Add 5-8 seconds of "breathing room" BEFORE the main content starts (intro/setup)
+   and 3-5 seconds AFTER the conclusion (reaction/pause) to avoid abrupt cuts.
+5. **The "stranger test":** A person who has NEVER seen this video must be able to watch the clip
+   and fully understand what's happening, what the point is, and feel satisfied (not confused) at the end.
+6. **If in doubt, make the clip LONGER, not shorter.** It's much better to have a 90-second complete clip
+   than a 45-second clip that leaves viewers confused.
+7. **Look for natural boundaries:** Topic changes, questions, "so basically...", "the thing is...",
+   "let me tell you...", laughter/applause, or silence gaps are great start/end points.
+
 TIMESTAMP RULES (VERY IMPORTANT):
 - Use the EXACT second values from the transcript timestamps
-- "start" = the timestamp of the FIRST transcript line of the clip
-- "end" = the END timestamp of the LAST transcript line of the clip
-- START the clip 3-5 seconds BEFORE the hook moment for a smooth intro
-- END the clip at a natural pause, NOT mid-sentence
+- "start" = the timestamp of the FIRST transcript line of the clip (including context/setup)
+- "end" = the END timestamp of the LAST transcript line of the clip (including conclusion/reaction)
 - Each clip MUST be between {clip_duration} seconds long
 - MINIMUM {min_dur} seconds per clip — NO EXCEPTIONS
+- When the moment is great but short, expand by including more buildup before and reaction after
 
 CLIP QUALITY RULES:
 - Each clip must make sense WITHOUT any other context — a stranger should understand it
-- The clip should have a clear POINT or PUNCHLINE
+- The clip should have a clear POINT or PUNCHLINE that is fully delivered
 - Avoid starting mid-conversation without context
-- Avoid ending abruptly — find a natural stopping point
+- Avoid ending abruptly — ALWAYS find a natural stopping point where the thought is COMPLETE
 - If the best moment is short, include surrounding buildup and reaction
 - Space clips across the video — don't cluster them together
-- Every clip must be genuinely interesting
+- Every clip must be genuinely interesting AND self-contained
 
 CRITICAL RULE — CLIP COUNT:
 - You MUST return EXACTLY {num_clips} clips. No more, no less.
@@ -2439,7 +2842,7 @@ Respond ONLY with a valid JSON array (no markdown, no code fences):
         config={
             "temperature": 0.4,
             "max_output_tokens": 65536,
-            "system_instruction": "You are a Gen-Z content creator and YouTube SEO expert who makes viral Shorts. Your style is casual, funny, uses trendy slang. ALWAYS use the actual name of the person/channel (e.g. 'Kronii', 'Zeta', 'Felix Siauw') — NEVER say 'streamer', 'creator', 'YouTuber'. Respond with valid, complete JSON only. For viral_score, rate 1-100 honestly based on hook strength, emotional impact, shareability. For sentiment, pick the dominant emotion. For context_card, only include if the moment benefits from dramatic context (otherwise null). For hook_text, write what would appear as big text in first 2 seconds to stop scrolling. For seo_tags, include mix of broad and niche tags. For title_variants, give 3 genuinely different angles/framings. For niche_hashtags, find specific hashtags relevant to the topic with lower competition. For best_posting_time, suggest platform-specific optimal upload times based on the content niche and target audience (use WIB/Jakarta timezone for Indonesian content). For engagement_prediction, honestly assess comment/share/save potential and explain why. For emoji_keywords, provide word-to-emoji mappings relevant to the clip content for subtitle enhancement. Keep titles under 8 words and descriptions under 15 words. Use precise timestamps.",
+            "system_instruction": "You are a Gen-Z content creator and YouTube SEO expert who makes viral Shorts. Your style is casual, funny, uses trendy slang. ALWAYS use the actual name of the person/channel (e.g. 'Kronii', 'Zeta', 'Felix Siauw') — NEVER say 'streamer', 'creator', 'YouTuber'. YOUR #1 PRIORITY: Every clip must be SELF-CONTAINED and COMPLETE. Never cut mid-thought, mid-sentence, or mid-argument. Always include the full setup/question AND the full answer/punchline/conclusion. Viewers must NEVER feel the clip is 'hanging' or 'cut off'. When in doubt, make clips LONGER to include full context. Respond with valid, complete JSON only. For viral_score, rate 1-100 honestly based on hook strength, emotional impact, shareability. For sentiment, pick the dominant emotion. For context_card, only include if the moment benefits from dramatic context (otherwise null). For hook_text, write what would appear as big text in first 2 seconds to stop scrolling. For seo_tags, include mix of broad and niche tags. For title_variants, give 3 genuinely different angles/framings. For niche_hashtags, find specific hashtags relevant to the topic with lower competition. For best_posting_time, suggest platform-specific optimal upload times based on the content niche and target audience (use WIB/Jakarta timezone for Indonesian content). For engagement_prediction, honestly assess comment/share/save potential and explain why. For emoji_keywords, provide word-to-emoji mappings relevant to the clip content for subtitle enhancement. Keep titles under 8 words and descriptions under 15 words. Use precise timestamps.",
         },
     )
 
@@ -2490,18 +2893,23 @@ Respond ONLY with a valid JSON array (no markdown, no code fences):
             else:
                 raise ValueError(f"Could not parse AI response as JSON. Raw:\n{content[:500]}")
 
-        if not clips:
-            raise ValueError("AI returned an empty clip list.")
+    if not clips:
+        raise ValueError("AI returned an empty clip list.")
 
-    # Post-process: enforce minimum clip duration
+    # Post-process: enforce minimum clip duration and add breathing room
     for clip in clips:
         duration = clip.get("end", 0) - clip.get("start", 0)
         if duration < min_dur:
             # Expand the clip to meet minimum duration
             needed = min_dur - duration
-            # Add more context before and after
-            clip["start"] = max(0, clip["start"] - needed / 2)
-            clip["end"] = clip["end"] + needed / 2
+            # Add more context before (40%) and after (60%) — ending buffer matters more
+            clip["start"] = max(0, clip["start"] - needed * 0.4)
+            clip["end"] = clip["end"] + needed * 0.6
+
+        # Always add a small safety buffer to avoid abrupt cuts
+        # 2s before for intro breathing room, 3s after for conclusion
+        clip["start"] = max(0, clip["start"] - 2)
+        clip["end"] = clip["end"] + 3
 
     # Retry if AI returned fewer clips than requested
     if len(clips) < num_clips:
@@ -2954,10 +3362,62 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return True
 
 
-def download_video(video_url: str, output_path: str) -> dict:
+def download_video(video_url: str, output_path: str, job: dict = None) -> dict:
     """Download a YouTube video at the best available quality using yt-dlp.
-    Retries the entire download up to 3 times on network failures."""
-    ydl_opts = {
+    Retries the entire download up to 3 times on network failures.
+    If job dict is provided, updates it with real-time download progress."""
+    _rate_limit_wait()
+
+    def _progress_hook(d):
+        """yt-dlp progress hook — updates job dict with download percentage."""
+        if job is None:
+            return
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes", 0)
+            speed = d.get("speed") or 0
+            eta = d.get("eta") or 0
+            if total > 0:
+                pct = round(downloaded / total * 100, 1)
+            else:
+                pct = 0
+            # Format speed
+            if speed > 0:
+                if speed >= 1_048_576:
+                    speed_str = f"{speed / 1_048_576:.1f} MB/s"
+                else:
+                    speed_str = f"{speed / 1024:.0f} KB/s"
+            else:
+                speed_str = "..."
+            # Format ETA
+            if eta > 0:
+                eta_m, eta_s = divmod(int(eta), 60)
+                eta_str = f"{eta_m}:{eta_s:02d}" if eta_m else f"{eta_s}s"
+            else:
+                eta_str = ""
+            # Format total size
+            if total > 0:
+                if total >= 1_073_741_824:
+                    size_str = f"{total / 1_073_741_824:.1f} GB"
+                elif total >= 1_048_576:
+                    size_str = f"{total / 1_048_576:.0f} MB"
+                else:
+                    size_str = f"{total / 1024:.0f} KB"
+            else:
+                size_str = ""
+            job["download_progress"] = {
+                "percent": pct,
+                "speed": speed_str,
+                "eta": eta_str,
+                "size": size_str,
+            }
+            job["step"] = f"Downloading video… {pct:.0f}%"
+        elif d.get("status") == "finished":
+            if job is not None:
+                job["download_progress"] = {"percent": 100, "speed": "", "eta": "", "size": ""}
+                job["step"] = "Download complete, processing…"
+
+    ydl_opts = _apply_rate_limit_opts({
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
         "outtmpl": output_path,
         "quiet": True,
@@ -2971,7 +3431,8 @@ def download_video(video_url: str, output_path: str) -> dict:
         "file_access_retries": 10,
         "continuedl": True,
         "noprogress": True,
-    }
+        "progress_hooks": [_progress_hook],
+    })
 
     max_attempts = 3
     last_error = None
@@ -3109,7 +3570,8 @@ def cut_clip(input_path: str, output_path: str, start: float, end: float,
 
         vf = (
             f"[0:v]split[bg][fg];"
-            f"[bg]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},gblur=sigma=40[bg_blur];"
+            f"[bg]scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},gblur=sigma=40,"
+            f"eq=brightness=-0.5:saturation=0.5[bg_blur];"
             f"[fg]scale={fg_w}:{fg_h}:flags=lanczos[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2"
         )
@@ -3127,11 +3589,21 @@ def cut_clip(input_path: str, output_path: str, start: float, end: float,
         vf += (f"[vid];[1:v]scale={wm_size}:-1:flags=lanczos,format=rgba,"
                f"colorchannelmixer=aa=0.6[wm];[vid][wm]overlay=W-w-20:H-h-20")
 
+    # Step 4: Fade-out to black at the end of the clip (video + audio)
+    fade_duration = 0.7  # seconds
+    if duration > fade_duration + 0.5:
+        fade_start = round(duration - fade_duration, 3)
+        vf += f",fade=t=out:st={fade_start}:d={fade_duration}:color=black"
+        af = f"afade=t=out:st={fade_start}:d={fade_duration}"
+    else:
+        af = None
+
     cmd = [
         "ffmpeg", "-y",
         *inputs,
         "-t", str(duration),
         "-filter_complex", vf,
+        *([ "-af", af ] if af else []),
         "-c:v", "libx264",
         "-c:a", "aac",
         "-preset", "fast",
@@ -3647,7 +4119,8 @@ def process_job_analyze(job_id: str, video_url: str, num_clips: int, clip_durati
 
         # Step 2: Get video info
         job["step"] = "Getting video information..."
-        with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+        _rate_limit_wait()
+        with yt_dlp.YoutubeDL(_apply_rate_limit_opts({"quiet": True})) as ydl:
             info = ydl.extract_info(video_url, download=False)
             video_title = info.get("title", "Unknown Video")
             video_duration = info.get("duration", 0)
@@ -3662,14 +4135,21 @@ def process_job_analyze(job_id: str, video_url: str, num_clips: int, clip_durati
             "channel": info.get("channel", info.get("uploader", "")),
         }
 
-        # Step 3: AI Analysis
+        # Step 3: Google Grounding — research the video & channel for extra context
+        job["step"] = "Researching video & channel on Google..."
+        channel_name = job["video_info"].get("channel", "") or job["video_info"].get("uploader", "")
+        google_context = get_video_context_from_google(video_title, channel_name, video_id)
+        if google_context:
+            job["video_info"]["google_context"] = google_context
+
+        # Step 4: AI Analysis
         job["step"] = "AI is analyzing the best moments..."
         if not GEMINI_API_KEY:
             job["status"] = "error"
             job["error"] = "Gemini API key not configured."
             return
 
-        clip_suggestions = analyze_with_ai(transcript_text, video_title, num_clips, clip_duration, custom_prompt)
+        clip_suggestions = analyze_with_ai(transcript_text, video_title, num_clips, clip_duration, custom_prompt, google_context=google_context)
 
         # Add unique IDs to each suggestion for selection
         for i, clip in enumerate(clip_suggestions):
@@ -3782,8 +4262,9 @@ def process_job_clip(job_id: str, selected_ids: list, sub_style: str = "bold",
         job["status"] = "downloading"
         job["step"] = f"Downloading video for {total_clips} clip(s)..."
         job["progress"] = {"current": 0, "total": total_clips, "percent": 0}
+        job["download_progress"] = {"percent": 0, "speed": "", "eta": "", "size": ""}
         video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
-        download_video(video_url, video_path)
+        download_video(video_url, video_path, job=job)
 
         # Step 4.3: Fetch word-level timestamps for precise subtitle timing (Whisper)
         word_timestamps = None
@@ -3886,13 +4367,16 @@ def _cut_and_finalize_clips(job_id: str):
         video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
         if not os.path.exists(video_path):
             job["step"] = "Re-downloading video..."
-            download_video(video_url, video_path)
+            job["download_progress"] = {"percent": 0, "speed": "", "eta": "", "size": ""}
+            download_video(video_url, video_path, job=job)
 
         created_clips = []
         for i, clip in enumerate(selected_clips):
             pct = int((i / total_clips) * 100)
+            clip_dur = round(clip["end"] - clip["start"], 1)
             job["step"] = f"Rendering clip {i + 1}/{total_clips}: {clip['title']}"
             job["progress"] = {"current": i + 1, "total": total_clips, "percent": pct}
+            job["clip_progress"] = {"clip": i + 1, "total": total_clips, "title": clip.get("title", f"Clip {i+1}"), "duration": clip_dur}
 
             safe_title = re.sub(r'[^\w\s-]', '', clip['title'])[:50].strip()
             clip_filename = f"clip_{i + 1}_{safe_title}.mp4"
@@ -4048,6 +4532,7 @@ def _cut_and_finalize_clips(job_id: str):
         job["progress"] = {"current": total_clips, "total": total_clips, "percent": 100}
 
         save_to_history(job)
+        _save_job_to_disk(job)
 
         try:
             send_webhook_notification(job)
@@ -4111,7 +4596,7 @@ def create_clip_job():
 @app.route("/api/job/<job_id>/confirm", methods=["POST"])
 def confirm_clips(job_id):
     """Phase 2: User confirms which clips to process."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
     if job["status"] != "preview":
@@ -4195,7 +4680,7 @@ def confirm_clips(job_id):
 @app.route("/api/job/<job_id>/subtitle_preview")
 def get_subtitle_preview(job_id):
     """Return subtitle chunks for ALL selected clips (for pre-render preview editing)."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
     if job["status"] != "subtitle_preview":
@@ -4364,7 +4849,7 @@ def get_subtitle_preview(job_id):
 @app.route("/api/job/<job_id>/render", methods=["POST"])
 def render_clips(job_id):
     """Start final rendering with user-reviewed subtitles and style settings."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
     if job["status"] != "subtitle_preview":
@@ -4410,7 +4895,7 @@ def render_clips(job_id):
 @app.route("/api/job/<job_id>/trim", methods=["POST"])
 def trim_clip(job_id):
     """Re-cut a single clip with adjusted start/end (±5s trimming)."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -4497,7 +4982,7 @@ def trim_clip(job_id):
 def get_clip_subtitles(job_id, clip_index):
     """Return subtitle chunks for a clip so the user can edit them in the UI.
     Generates fresh subtitles from stored segments/word_timestamps."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -4684,7 +5169,7 @@ def get_clip_subtitles(job_id, clip_index):
 def save_clip_subtitles(job_id, clip_index):
     """Save user-edited subtitles and re-render the clip with updated subs.
     Body: { chunks: [{start, end, text, speaker?}, ...], speaker_colors?: {"Speaker 1": "#00ffff", ...} }"""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -4902,7 +5387,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 @app.route("/api/job/<job_id>")
 def get_job_status(job_id):
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found", "status": "error"}), 404
     # Don't expose internal fields
@@ -4937,7 +5422,7 @@ def download_all_clips(job_id):
     import zipfile
     import io
 
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -5049,7 +5534,7 @@ def get_thumbnail(job_id, filename):
     clip_dir = CLIPS_DIR / job_id
 
     # First, try to find the thumbnail via the job's clip data (clip_N_thumb.jpg)
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if job and job.get("clips"):
         for clip in job["clips"]:
             if clip.get("filename") == filename and clip.get("thumbnail"):
@@ -5079,7 +5564,7 @@ def get_thumbnail(job_id, filename):
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/thumbnails")
 def get_thumbnail_variants(job_id, clip_index):
     """Get thumbnail variants for a clip."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -5101,7 +5586,7 @@ def get_thumbnail_variants(job_id, clip_index):
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/select-thumbnail", methods=["POST"])
 def select_thumbnail_route(job_id, clip_index):
     """Select a thumbnail variant for a clip."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
 
@@ -5211,7 +5696,7 @@ def test_webhook():
 @app.route("/api/job/<job_id>/recap", methods=["POST"])
 def generate_recap(job_id):
     """Generate a smart recap for a completed job."""
-    job = jobs.get(job_id)
+    job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
@@ -5291,5 +5776,6 @@ def get_viral_patterns():
 
 
 if __name__ == "__main__":
+    _backfill_existing_jobs()
     print("🎬 AI Clipper running at http://localhost:5000")
     app.run(debug=True, port=5000)

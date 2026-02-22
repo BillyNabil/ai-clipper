@@ -115,8 +115,21 @@ document.addEventListener("click", function _reqNotif() {
     document.removeEventListener("click", _reqNotif);
 }, { once: true });
 
-function copyText(text, label = "Copied!") {
-    navigator.clipboard.writeText(text).then(() => showToast(label));
+function copyText(text, label = "Copied!", btnEl = null) {
+    navigator.clipboard.writeText(text).then(() => {
+        showToast(label);
+        if (btnEl) {
+            const originalHTML = btnEl.innerHTML;
+            btnEl.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg> Copied`;
+            btnEl.style.color = "var(--success)";
+            btnEl.style.borderColor = "var(--success)";
+            setTimeout(() => {
+                btnEl.innerHTML = originalHTML;
+                btnEl.style.color = "";
+                btnEl.style.borderColor = "";
+            }, 2000);
+        }
+    });
 }
 
 // ── Phase 1: Start clipping ──────────────────────
@@ -134,11 +147,28 @@ async function startClipping() {
     const numClips = parseInt($("#numClips").value);
     const clipDuration = $("#clipDuration").value;
 
+    // Close settings panel to save space
+    const settingsWrap = document.querySelector(".settings-wrap");
+    if (settingsWrap && settingsWrap.open) {
+        settingsWrap.open = false;
+    }
+
     resetUI();
     show($("#progressSection"));
+    
+    // Smooth scroll to progress section
+    setTimeout(() => {
+        const progressEl = $("#progressSection");
+        if (progressEl) {
+            const y = progressEl.getBoundingClientRect().top + window.scrollY - 100;
+            window.scrollTo({ top: y, behavior: "smooth" });
+        }
+    }, 50);
+
     updateStage("analyzing");
     $("#clipBtn").disabled = true;
     $("#clipBtn").classList.add("loading");
+    startAnalyzingPhrases();
 
     try {
         const customPrompt = $("#customPrompt").value.trim();
@@ -152,8 +182,10 @@ async function startClipping() {
         if (data.error) throw new Error(data.error);
 
         currentJobId = data.job_id;
+        localStorage.setItem("clipper_currentJobId", currentJobId);
         startPolling();
     } catch (err) {
+        stopAnalyzingPhrases();
         showError(err.message);
     }
 }
@@ -178,6 +210,7 @@ async function pollJob() {
 
         if (job.error && job.status === "error") {
             clearInterval(pollTimer);
+            stopAnalyzingPhrases();
             showError(job.error);
             return;
         }
@@ -233,26 +266,87 @@ async function pollJob() {
         console.error(`Polling error (${pollErrorCount}/${MAX_POLL_ERRORS}):`, err);
         if (pollErrorCount >= MAX_POLL_ERRORS) {
             clearInterval(pollTimer);
+            stopAnalyzingPhrases();
             showError("Lost connection to server. Please check your connection and try again.");
         }
     }
 }
 
 // ── Progress ──────────────────────────────────────
+const analyzingPhrases = [
+    "Analyzing your video...",
+    "Finding the best moments...",
+    "Extracting audio...",
+    "Transcribing speech...",
+    "Identifying viral hooks...",
+    "Almost there..."
+];
+let analyzingPhraseIndex = 0;
+let analyzingPhraseTimer = null;
+
+function startAnalyzingPhrases() {
+    if (analyzingPhraseTimer) clearInterval(analyzingPhraseTimer);
+    analyzingPhraseIndex = 0;
+    $("#progressTitle").textContent = analyzingPhrases[0];
+    analyzingPhraseTimer = setInterval(() => {
+        analyzingPhraseIndex = (analyzingPhraseIndex + 1) % analyzingPhrases.length;
+        $("#progressTitle").textContent = analyzingPhrases[analyzingPhraseIndex];
+    }, 4000);
+}
+
+function stopAnalyzingPhrases() {
+    if (analyzingPhraseTimer) clearInterval(analyzingPhraseTimer);
+}
+
 function updateProgress(job) {
     const step = job.step || "";
     const prog = job.progress || {};
+    const dlProg = job.download_progress || {};
+    const clipProg = job.clip_progress || {};
 
     $("#progressStep").textContent = step;
 
     if (job.status === "analyzing") {
-        $("#progressTitle").textContent = "Analyzing your video...";
         // Indeterminate animation for analysis
         const bar = $("#progressBar");
         bar.style.width = "100%";
         bar.style.opacity = "0.3";
         bar.style.animation = "pulse 1.5s ease-in-out infinite";
+    } else if (job.status === "downloading" && dlProg.percent !== undefined) {
+        // ── Download progress from yt-dlp ──
+        stopAnalyzingPhrases();
+        const bar = $("#progressBar");
+        bar.style.animation = "none";
+        bar.style.opacity = "1";
+        const pct = Math.max(dlProg.percent, 2);
+        bar.style.width = `${pct}%`;
+
+        // Build detailed progress text
+        let titleText = `Downloading video… ${Math.round(dlProg.percent)}%`;
+        let detailParts = [];
+        if (dlProg.speed) detailParts.push(dlProg.speed);
+        if (dlProg.size) detailParts.push(dlProg.size);
+        if (dlProg.eta) detailParts.push(`ETA ${dlProg.eta}`);
+        
+        $("#progressTitle").textContent = titleText;
+        if (detailParts.length > 0) {
+            $("#progressStep").textContent = detailParts.join("  •  ");
+        }
+    } else if (job.status === "clipping" && clipProg.clip) {
+        // ── Clipping progress ──
+        stopAnalyzingPhrases();
+        const bar = $("#progressBar");
+        bar.style.animation = "none";
+        bar.style.opacity = "1";
+        const pct = Math.max(prog.percent || 0, 5);
+        bar.style.width = `${pct}%`;
+
+        const clipTitle = clipProg.title || `Clip ${clipProg.clip}`;
+        const clipDur = clipProg.duration ? ` (${fmtDuration(clipProg.duration)})` : "";
+        $("#progressTitle").textContent = `Rendering clip ${clipProg.clip}/${clipProg.total}`;
+        $("#progressStep").textContent = `${clipTitle}${clipDur}`;
     } else if (prog.total > 0) {
+        stopAnalyzingPhrases();
         const bar = $("#progressBar");
         bar.style.animation = "none";
         bar.style.opacity = "1";
@@ -990,19 +1084,19 @@ function showResults(job) {
                     </a>
                     <button onclick="openSubtitleEditor('${job.id}', ${clip.clip_index})" title="Edit subtitle text and timing">✏️ Edit Subs</button>
                     ${seoFile ? `<a href="${API}/api/clip/${job.id}/${encodeURIComponent(seoFile)}/seo" class="btn ghost sm" download>📄 SEO File</a>` : ""}
-                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!')">📋 Title (EN)</button>` : ""}
-                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!')">📝 Caption (EN)</button>` : ""}
-                    ${socialId ? `<button onclick="copyText(\`${escJs(socialId)}\`, 'Judul disalin!')">📋 Judul (ID)</button>` : ""}
-                    ${captionId ? `<button onclick="copyText(\`${escJs(captionId)}\`, 'Caption disalin!')">📝 Caption (ID)</button>` : ""}
+                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!', this)">📋 Title (EN)</button>` : ""}
+                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!', this)">📝 Caption (EN)</button>` : ""}
+                    ${socialId ? `<button onclick="copyText(\`${escJs(socialId)}\`, 'Judul disalin!', this)">📋 Judul (ID)</button>` : ""}
+                    ${captionId ? `<button onclick="copyText(\`${escJs(captionId)}\`, 'Caption disalin!', this)">📝 Caption (ID)</button>` : ""}
                 </div>
 
                 <!-- SEO Copy Buttons -->
                 <div class="clip-actions seo-actions">
-                    ${seoDesc ? `<button onclick="copyText(\`${escJs(seoDesc)}\`, 'Description copied!')">📝 Description</button>` : ""}
-                    ${seoTags ? `<button onclick="copyText(\`${escJs(seoTags)}\`, 'Tags copied!')">🏷 Tags</button>` : ""}
-                    ${nicheHashtags ? `<button onclick="copyText(\`${escJs(nicheHashtags)}\`, 'Hashtags copied!')">🔖 Hashtags</button>` : ""}
-                    ${communityPost ? `<button onclick="copyText(\`${escJs(communityPost)}\`, 'Community post copied!')">💬 Community Post</button>` : ""}
-                    ${titleVariants.length > 0 ? `<button onclick="copyText(\`${escJs(titleVariants.join('\\n'))}\`, 'A/B titles copied!')">🔀 A/B Titles</button>` : ""}
+                    ${seoDesc ? `<button onclick="copyText(\`${escJs(seoDesc)}\`, 'Description copied!', this)">📝 Description</button>` : ""}
+                    ${seoTags ? `<button onclick="copyText(\`${escJs(seoTags)}\`, 'Tags copied!', this)">🏷 Tags</button>` : ""}
+                    ${nicheHashtags ? `<button onclick="copyText(\`${escJs(nicheHashtags)}\`, 'Hashtags copied!', this)">🔖 Hashtags</button>` : ""}
+                    ${communityPost ? `<button onclick="copyText(\`${escJs(communityPost)}\`, 'Community post copied!', this)">💬 Community Post</button>` : ""}
+                    ${titleVariants.length > 0 ? `<button onclick="copyText(\`${escJs(titleVariants.join('\\n'))}\`, 'A/B titles copied!', this)">🔀 A/B Titles</button>` : ""}
                 </div>
 
                 <!-- Share buttons -->
@@ -1281,6 +1375,7 @@ async function loadHistory() {
         history.forEach((item) => {
             const el = document.createElement("div");
             el.className = "history-item";
+            el.style.cursor = "pointer";
 
             const title = item.video_title || "Unknown Video";
             const clipCount = item.clip_count || 0;
@@ -1296,6 +1391,9 @@ async function loadHistory() {
                     <div>${time}</div>
                 </div>
             `;
+
+            // Click to restore completed job
+            el.addEventListener("click", () => viewJobFromHistory(item.id));
 
             list.appendChild(el);
         });
@@ -1314,6 +1412,37 @@ async function clearHistory() {
     }
 }
 
+async function viewJobFromHistory(jobId) {
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${jobId}`, {}, 10000);
+        if (!res.ok) {
+            showToast("Job no longer available on server");
+            return;
+        }
+        const job = await res.json();
+        if (job.error) {
+            showToast("Job no longer available");
+            return;
+        }
+        currentJobId = jobId;
+        localStorage.setItem("clipper_currentJobId", jobId);
+
+        // Hide other sections
+        hide($("#progressSection"));
+        hide($("#previewSection"));
+        hide($("#errorSection"));
+
+        if (job.status === "complete") {
+            showResults(job);
+        } else {
+            showToast(`Job status: ${job.status}`);
+        }
+    } catch (err) {
+        console.error("View job error:", err);
+        showToast("Could not load job");
+    }
+}
+
 // ── Error ─────────────────────────────────────────
 function showError(msg) {
     hide($("#progressSection"));
@@ -1329,6 +1458,8 @@ function resetUI() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
     pollErrorCount = 0;
+    currentJobId = null;
+    localStorage.removeItem("clipper_currentJobId");
 
     hide($("#progressSection"));
     hide($("#previewSection"));
@@ -1387,7 +1518,60 @@ document.addEventListener("DOMContentLoaded", () => {
     checkWatermark();
     // Load saved templates
     refreshTemplateList();
+
+    // ── Restore previous job on refresh ──────────────
+    restoreLastJob();
 });
+
+async function restoreLastJob() {
+    const savedJobId = localStorage.getItem("clipper_currentJobId");
+    if (!savedJobId) return;
+
+    try {
+        const res = await fetchWithTimeout(`${API}/api/job/${savedJobId}`, {}, 10000);
+        if (!res.ok) {
+            // Job no longer exists on server, clean up
+            localStorage.removeItem("clipper_currentJobId");
+            return;
+        }
+        const job = await res.json();
+        if (job.error && job.status === "error") {
+            localStorage.removeItem("clipper_currentJobId");
+            return;
+        }
+
+        currentJobId = savedJobId;
+
+        switch (job.status) {
+            case "complete":
+                // Restore the completed results
+                showResults(job);
+                break;
+            case "queued":
+            case "analyzing":
+            case "downloading":
+            case "clipping":
+                // Job still in progress — resume polling
+                show($("#progressSection"));
+                updateProgress(job);
+                startPolling();
+                break;
+            case "preview":
+                showPreview(job);
+                break;
+            case "subtitle_preview":
+                showSubtitlePreview(job);
+                break;
+            default:
+                // Unknown or terminal error state — clean up
+                localStorage.removeItem("clipper_currentJobId");
+                break;
+        }
+    } catch (err) {
+        console.warn("Could not restore previous job:", err);
+        localStorage.removeItem("clipper_currentJobId");
+    }
+}
 
 // ── Settings Templates (localStorage) ─────────────
 function getSettingsSnapshot() {
@@ -1707,7 +1891,7 @@ async function generateRecap() {
                 <div class="card-head">
                     <h3>📝 Smart Recap</h3>
                     <div class="head-actions">
-                        <button class="btn ghost sm" onclick="copyText(\`${escJs(r.recap_script || '')}\`, 'Script copied!')">📋 Copy Script</button>
+                        <button class="btn ghost sm" onclick="copyText(\`${escJs(r.recap_script || '')}\`, 'Script copied!', this)">📋 Copy Script</button>
                         <button class="btn ghost sm" onclick="hide($('#recapContainer'))">✕</button>
                     </div>
                 </div>
@@ -2535,3 +2719,31 @@ function getSpeakerColorsFromSettings() {
     });
     return colors;
 }
+
+// ── Initialization & UX ──────────────────────────────────────────
+document.addEventListener("DOMContentLoaded", () => {
+    const urlInput = document.getElementById("videoUrl");
+    const clearBtn = document.getElementById("clearUrlBtn");
+
+    if (urlInput) {
+        // Auto-focus the URL input on load
+        urlInput.focus();
+
+        // Show/hide clear button
+        urlInput.addEventListener("input", () => {
+            if (clearBtn) {
+                clearBtn.style.display = urlInput.value.length > 0 ? "flex" : "none";
+            }
+        });
+    }
+
+    if (clearBtn) {
+        clearBtn.addEventListener("click", () => {
+            if (urlInput) {
+                urlInput.value = "";
+                urlInput.focus();
+                clearBtn.style.display = "none";
+            }
+        });
+    }
+});
