@@ -1,4 +1,13 @@
-// ── State ──────────────────────────────────────────
+﻿/*
+ * Frontend workflow overview:
+ * 1) User submits source via startClipping() (URL or local file).
+ * 2) pollJob() watches backend status changes and switches UI sections.
+ * 3) User confirms clip candidates in preview, then reviews subtitle preview.
+ * 4) startRender() triggers final render and showResults() displays downloadable clips.
+ * 5) Optional subtitle editor can re-render individual clips after completion.
+ */
+
+// ââ State ââââââââââââââââââââââââââââââââââââââââââ
 const API = "";
 let currentJobId = null;
 let pollTimer = null;
@@ -7,7 +16,8 @@ let hasWatermark = false;
 let pollErrorCount = 0;
 const MAX_POLL_ERRORS = 5;
 
-// ── Fetch with timeout ────────────────────────────
+// ââ Fetch with timeout ââââââââââââââââââââââââââââ
+// Abort slow network calls so UI does not hang forever when backend is unreachable.
 function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), timeoutMs);
@@ -15,12 +25,57 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 30000) {
         .finally(() => clearTimeout(id));
 }
 
-// ── DOM Helpers ───────────────────────────────────
+// ââ DOM Helpers âââââââââââââââââââââââââââââââââââ
 const $ = (sel) => document.querySelector(sel);
-const show = (el) => el?.classList.remove("hidden");
-const hide = (el) => el?.classList.add("hidden");
+const show = (el) => {
+    if (!el) return;
+    el.classList.remove("hidden");
+    el.style.display = "";
+};
+const hide = (el) => {
+    if (!el) return;
+    el.classList.add("hidden");
+    el.style.display = "none";
+};
 
-// ── Format helpers ────────────────────────────────
+// Single place to switch sidebar views and keep nav/header state in sync.
+function switchView(sectionId, toggleId, title, subtitle) {
+    const sections = document.querySelectorAll(".view-section");
+    sections.forEach((section) => {
+        hide(section);
+        section.style.display = "none";
+    });
+
+    const activeSection = document.getElementById(sectionId);
+    if (activeSection) {
+        activeSection.classList.remove("hidden");
+        activeSection.style.display = "block";
+    }
+
+    // Keep "How it works" visible only in workspace view.
+    const howItWorks = document.getElementById("how-it-works");
+    if (howItWorks) {
+        if (sectionId === "workspaceView") show(howItWorks);
+        else hide(howItWorks);
+    }
+
+    document.querySelectorAll(".sidebar .nav-btn").forEach((btn) => btn.classList.remove("active"));
+    document.getElementById(toggleId)?.classList.add("active");
+
+    const titleEl = document.querySelector(".page-header h1");
+    const subtitleEl = document.querySelector(".page-sub");
+    if (titleEl) titleEl.textContent = title || "New Project";
+    if (subtitleEl) subtitleEl.textContent = subtitle || "";
+
+    if (sectionId === "historySection") {
+        loadHistory();
+    }
+}
+
+// Ensure inline HTML handlers always resolve to this implementation.
+window.switchView = switchView;
+
+// ââ Format helpers ââââââââââââââââââââââââââââââââ
 function fmtTime(sec) {
     sec = Math.max(0, Math.round(sec));
     const m = Math.floor(sec / 60);
@@ -44,7 +99,7 @@ function timeSince(ts) {
     return `${Math.floor(diff / 86400)}d ago`;
 }
 
-// ── Toast ─────────────────────────────────────────
+// ââ Toast âââââââââââââââââââââââââââââââââââââââââ
 let toastEl = null;
 function showToast(msg) {
     if (!toastEl) {
@@ -57,7 +112,7 @@ function showToast(msg) {
     setTimeout(() => toastEl.classList.remove("show"), 1800);
 }
 
-// ── Notification Sound & Browser Notification ─────
+// ââ Notification Sound & Browser Notification âââââ
 function playNotifSound() {
     try {
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -90,7 +145,7 @@ function sendBrowserNotification(title, body) {
     if (Notification.permission === "granted") {
         const n = new Notification(title, {
             body,
-            icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>",
+            icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>ðŸŽ¬</text></svg>",
             tag: "clipper-job-done",
         });
         n.onclick = () => { window.focus(); n.close(); };
@@ -102,8 +157,8 @@ function sendBrowserNotification(title, body) {
 function notifyJobComplete(videoTitle, clipCount) {
     playNotifSound();
     sendBrowserNotification(
-        "✅ Clips Ready!",
-        `${videoTitle} — ${clipCount} clip${clipCount !== 1 ? "s" : ""} created`
+        "âœ Clips Ready!",
+        `${videoTitle} â ${clipCount} clip${clipCount !== 1 ? "s" : ""} created`
     );
 }
 
@@ -132,13 +187,62 @@ function copyText(text, label = "Copied!", btnEl = null) {
     });
 }
 
-// ── Phase 1: Start clipping ──────────────────────
+function _fmtFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return "";
+    if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${Math.round(n / 1024)} KB`;
+}
+
+function onLocalVideoSelected(input) {
+    const file = input?.files?.[0];
+    const btn = $("#videoFileBtn");
+    const clearBtn = $("#clearVideoFileBtn");
+    const hint = $("#sourceModeHint");
+
+    if (!btn) return;
+
+    if (!file) {
+        btn.textContent = "Upload video";
+        btn.classList.remove("has-file");
+        if (clearBtn) hide(clearBtn);
+        if (hint) hint.textContent = "Input source: YouTube URL or local video upload";
+        return;
+    }
+
+    const shortName = file.name.length > 24 ? `${file.name.slice(0, 21)}...` : file.name;
+    btn.textContent = shortName;
+    btn.classList.add("has-file");
+    if (clearBtn) show(clearBtn);
+    if (hint) hint.textContent = `Local file selected: ${shortName} (${_fmtFileSize(file.size)})`;
+}
+
+function clearLocalVideo() {
+    const input = $("#videoFile");
+    if (!input) return;
+    input.value = "";
+    onLocalVideoSelected(input);
+}
+
+// ââ Phase 1: Start clipping ââââââââââââââââââââââ
+/**
+ * Create a new clipping job.
+ * Chooses the proper API endpoint based on source type (YouTube vs local upload)
+ * and then starts polling until backend reaches a terminal/interaction state.
+ */
 async function startClipping() {
     const url = $("#videoUrl").value.trim();
-    if (!url) { $("#videoUrl").focus(); return; }
+    const localFile = $("#videoFile")?.files?.[0] || null;
 
-    // Basic YouTube URL validation
-    if (!/(?:youtube\.com|youtu\.be)/.test(url) && !/^[a-zA-Z0-9_-]{11}$/.test(url)) {
+    if (!url && !localFile) {
+        $("#videoUrl").focus();
+        showToast("Paste a YouTube URL or upload a local video file");
+        return;
+    }
+
+    // URL validation only applies when local file is not selected.
+    if (!localFile && !/(?:youtube\.com|youtu\.be)/.test(url) && !/^[a-zA-Z0-9_-]{11}$/.test(url)) {
         showToast("Please paste a valid YouTube URL");
         $("#videoUrl").focus();
         return;
@@ -172,11 +276,37 @@ async function startClipping() {
 
     try {
         const customPrompt = $("#customPrompt").value.trim();
-        const res = await fetchWithTimeout(`${API}/api/clip`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url, num_clips: numClips, clip_duration: clipDuration, custom_prompt: customPrompt }),
-        }, 60000);
+        const sourceLang = $("#sourceLang")?.value || "auto";
+        const speechModel = $("#speechModel")?.value || "whisperx";
+
+        let res;
+        if (localFile) {
+            const formData = new FormData();
+            formData.append("file", localFile);
+            formData.append("num_clips", String(numClips));
+            formData.append("clip_duration", clipDuration);
+            formData.append("custom_prompt", customPrompt);
+            formData.append("source_lang", sourceLang);
+            formData.append("speech_model", speechModel);
+
+            res = await fetchWithTimeout(`${API}/api/clip/upload`, {
+                method: "POST",
+                body: formData,
+            }, 1800000);
+        } else {
+            res = await fetchWithTimeout(`${API}/api/clip`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    url,
+                    num_clips: numClips,
+                    clip_duration: clipDuration,
+                    custom_prompt: customPrompt,
+                    source_lang: sourceLang,
+                    speech_model: speechModel,
+                }),
+            }, 60000);
+        }
 
         const data = await res.json();
         if (data.error) throw new Error(data.error);
@@ -190,7 +320,8 @@ async function startClipping() {
     }
 }
 
-// ── Polling ───────────────────────────────────────
+// ââ Polling âââââââââââââââââââââââââââââââââââââââ
+// Poll backend job status on a fixed interval and keep only one active timer.
 function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
     pollErrorCount = 0;
@@ -198,6 +329,7 @@ function startPolling() {
     pollJob();
 }
 
+// Central state machine: maps backend status to the correct UI section and actions.
 async function pollJob() {
     if (!currentJobId) return;
 
@@ -272,7 +404,7 @@ async function pollJob() {
     }
 }
 
-// ── Progress ──────────────────────────────────────
+// ââ Progress ââââââââââââââââââââââââââââââââââââââ
 const analyzingPhrases = [
     "Analyzing your video...",
     "Finding the best moments...",
@@ -313,7 +445,7 @@ function updateProgress(job) {
         bar.style.opacity = "0.3";
         bar.style.animation = "pulse 1.5s ease-in-out infinite";
     } else if (job.status === "downloading" && dlProg.percent !== undefined) {
-        // ── Download progress from yt-dlp ──
+        // ââ Download progress from yt-dlp ââ
         stopAnalyzingPhrases();
         const bar = $("#progressBar");
         bar.style.animation = "none";
@@ -322,7 +454,7 @@ function updateProgress(job) {
         bar.style.width = `${pct}%`;
 
         // Build detailed progress text
-        let titleText = `Downloading video… ${Math.round(dlProg.percent)}%`;
+        let titleText = `Downloading videoâ¦ ${Math.round(dlProg.percent)}%`;
         let detailParts = [];
         if (dlProg.speed) detailParts.push(dlProg.speed);
         if (dlProg.size) detailParts.push(dlProg.size);
@@ -330,10 +462,10 @@ function updateProgress(job) {
         
         $("#progressTitle").textContent = titleText;
         if (detailParts.length > 0) {
-            $("#progressStep").textContent = detailParts.join("  •  ");
+            $("#progressStep").textContent = detailParts.join("  â¢  ");
         }
     } else if (job.status === "clipping" && clipProg.clip) {
-        // ── Clipping progress ──
+        // ââ Clipping progress ââ
         stopAnalyzingPhrases();
         const bar = $("#progressBar");
         bar.style.animation = "none";
@@ -368,7 +500,8 @@ function updateStage(current) {
     });
 }
 
-// ── Preview (Phase 1 → Phase 2) ──────────────────
+// ââ Preview (Phase 1 â Phase 2) ââââââââââââââââââ
+// Render clip suggestions so user can choose which moments should be processed.
 function showPreview(job) {
     const section = $("#previewSection");
     const grid = $("#previewGrid");
@@ -401,8 +534,8 @@ function showPreview(job) {
                 <h4>${escHtml(clip.title || `Clip ${clip.clip_id}`)}</h4>
                 <p>${escHtml(clip.description || "")}</p>
                 <div class="preview-meta">
-                    <span class="preview-tag time">${fmtTime(clip.start)} – ${fmtTime(clip.end)} (${duration})</span>
-                    ${scorePercent ? `<span class="preview-tag score">🔥 ${scorePercent}/100</span>` : ""}
+                    <span class="preview-tag time">${fmtTime(clip.start)} â ${fmtTime(clip.end)} (${duration})</span>
+                    ${scorePercent ? `<span class="preview-tag score">ðŸ¥ ${scorePercent}/100</span>` : ""}
                     ${sentiment ? `<span class="preview-tag">${escHtml(sentiment)}</span>` : ""}
                 </div>
             </div>
@@ -436,7 +569,7 @@ function selectAllPreviews(selectAll) {
     updateConfirmBtn();
 }
 
-// ── Phase 2: Confirm & Process ───────────────────
+// ââ Phase 2: Confirm & Process âââââââââââââââââââ
 async function confirmClips() {
     const items = document.querySelectorAll(".preview-item.selected");
     const selectedIds = Array.from(items).map((el) => parseInt(el.dataset.clipId));
@@ -448,14 +581,9 @@ async function confirmClips() {
     const cropStyle = $("#cropStyle")?.value || "blur";
     const speakerDetect = $("#speakerDetect")?.value === "on";
     const speakerColors = speakerDetect ? getSpeakerColorsFromSettings() : {};
-    const funnyEdit = $("#funnyEdit")?.value || "off";
     const subColorEl = $("#subColor");
     const subColor = subColorEl && subColorEl.value !== "#ffffff" ? subColorEl.value : "";
     const credits = $("#creditsToggle")?.value !== "off";
-    const deadAirSkip = $("#deadAirSkip")?.value === "on";
-    const curiosityLoop = $("#curiosityLoop")?.value === "on";
-    const jumpCut = $("#jumpCut")?.value === "on";
-    const emojiSubs = $("#emojiSubs")?.value === "on";
 
     if (selectedIds.length === 0) {
         showToast("Select at least one clip!");
@@ -484,13 +612,8 @@ async function confirmClips() {
                 crop_style: cropStyle,
                 speaker_detect: speakerDetect,
                 speaker_colors: speakerColors,
-                funny_edit: funnyEdit,
                 sub_color: subColor,
                 credits: credits,
-                dead_air_skip: deadAirSkip,
-                curiosity_loop: curiosityLoop,
-                jump_cut: jumpCut,
-                emoji_subtitles: emojiSubs,
             }),
         });
 
@@ -503,7 +626,7 @@ async function confirmClips() {
     }
 }
 
-// ── Subtitle Preview (before rendering) ──────────────────────────────────────
+// ââ Subtitle Preview (before rendering) ââââââââââââââââââââââââââââââââââââââ
 
 let _prevClips = [];
 let _prevActiveClip = 0;
@@ -513,6 +636,10 @@ let _prevVideoReady = false;
 let _prevPlayheadRAF = null;
 let _prevDraggingBlock = null; // for future drag-resize
 
+/**
+ * Load editable subtitle chunks before final render.
+ * This phase lets users verify timing/text/speaker colors against the source video.
+ */
 async function showSubtitlePreview(job) {
     show($("#subtitlePreviewSection"));
 
@@ -530,7 +657,7 @@ async function showSubtitlePreview(job) {
         if (data.sub_color) { $("#prevFontColor").value = data.sub_color; $("#prevFontColorHex").textContent = data.sub_color; }
         if (data.stroke_color) { $("#prevStrokeColor").value = data.stroke_color; $("#prevStrokeColorHex").textContent = data.stroke_color; }
 
-        // Live colour & style → overlay
+        // Live colour & style â overlay
         $("#prevFontColor").oninput   = function() { $("#prevFontColorHex").textContent = this.value; _updatePrevOverlay(); };
         $("#prevStrokeColor").oninput = function() { $("#prevStrokeColorHex").textContent = this.value; _updatePrevOverlay(); };
         $("#prevSubStyle").onchange   = function() { _updatePrevOverlay(); };
@@ -551,7 +678,7 @@ async function showSubtitlePreview(job) {
     }
 }
 
-/* ── Video ── */
+/* ââ Video ââ */
 function _setupPrevVideo() {
     const video = $("#prevVideo");
     if (!video) return;
@@ -574,7 +701,7 @@ function _syncPrevVideoToClip() {
     video.pause();
     _updatePlayBtnIcon(false);
     const range = $("#prevVideoClipRange");
-    if (range) range.textContent = `Source ${_fmtPrevT(clip.start)} – ${_fmtPrevT(clip.end)}`;
+    if (range) range.textContent = `Source ${_fmtPrevT(clip.start)} â ${_fmtPrevT(clip.end)}`;
     // Time labels
     const lStart = $("#prevTLabelStart"), lEnd = $("#prevTLabelEnd");
     if (lStart) lStart.textContent = "0:00.0";
@@ -613,10 +740,10 @@ function _togglePrevPlay() {
 
 function _updatePlayBtnIcon(playing) {
     const btn = $("#prevPlayBtn");
-    if (btn) btn.textContent = playing ? "⏸" : "▶";
+    if (btn) btn.textContent = playing ? "â¸" : "â¶";
 }
 
-/* ── Master UI update (called on every timeupdate) ── */
+/* ââ Master UI update (called on every timeupdate) ââ */
 function _updatePrevUI() {
     _updatePrevTimeDisplay();
     _updatePrevPlayhead();
@@ -624,7 +751,7 @@ function _updatePrevUI() {
     _updatePrevOverlay();
 }
 
-/* Time display — relative to clip start */
+/* Time display â relative to clip start */
 function _updatePrevTimeDisplay() {
     const video = $("#prevVideo");
     if (!video || !_prevClips.length) return;
@@ -718,7 +845,7 @@ function _seekPrevToChunk(chunkIdx) {
     video.play().catch(() => {});
 }
 
-/* ── Timeline ── */
+/* ââ Timeline ââ */
 function _renderPrevTimeline() {
     const container = $("#prevTimelineBlocks");
     const ticksEl = $("#prevTimelineTicks");
@@ -734,7 +861,7 @@ function _renderPrevTimeline() {
         const width = ((c.end - c.start) / dur) * 100;
         const spkColor = _prevSpeakerColors[c.speaker] || "var(--accent)";
         const label = c.text || "";
-        const shortT = `${_fmtPrevTms(c.start)} – ${_fmtPrevTms(c.end)}`;
+        const shortT = `${_fmtPrevTms(c.start)} â ${_fmtPrevTms(c.end)}`;
         return `<div class="sprev-tl-block" data-idx="${i}"
             style="left:${left}%;width:${Math.max(width, 0.5)}%;background:${spkColor}30;border-color:${spkColor}"
             onclick="event.stopPropagation();_seekPrevToChunk(${i})"
@@ -787,7 +914,7 @@ function _onPrevTimelineClick(e) {
     _updatePrevUI();
 }
 
-/* ── Time formatting helpers ── */
+/* ââ Time formatting helpers ââ */
 function _fmtPrevT(s) {
     if (!s || isNaN(s)) return "0:00";
     const m = Math.floor(s / 60);
@@ -802,7 +929,7 @@ function _fmtPrevTms(s) {
     return `${m}:${sec.toString().padStart(2, "0")}.${ds}`;
 }
 
-/* ── Clip Tabs ── */
+/* ââ Clip Tabs ââ */
 function renderPrevClipTabs() {
     const tabs = $("#prevClipTabs");
     if (!tabs) return;
@@ -821,7 +948,7 @@ function selectPrevClip(idx) {
     _syncPrevVideoToClip();
 }
 
-/* ── Subtitle editor list ── */
+/* ââ Subtitle editor list ââ */
 function renderPrevSubtitles() {
     const list = $("#prevSubList");
     if (!_prevClips.length) { list.innerHTML = `<p class="dim" style="padding:1rem">No clips to preview.</p>`; return; }
@@ -857,7 +984,7 @@ function renderPrevSubtitles() {
             <input type="number" class="sub-col-time sub-input" value="${chunk.end}"   step="0.01" min="0" max="${clip.duration}" onchange="_onPrevChunkEdit(${i},'end',this.value)"   onclick="event.stopPropagation()" />
             ${speakerCol}
             <input type="text" class="sub-col-text sub-input" value="${safeText}" oninput="_onPrevChunkEdit(${i},'text',this.value)" onclick="event.stopPropagation()" />
-            <button class="sub-del-btn" onclick="event.stopPropagation();deletePrevChunk(${i})" title="Delete">🗑</button>
+            <button class="sub-del-btn" onclick="event.stopPropagation();deletePrevChunk(${i})" title="Delete">ðŸ</button>
         </div>`;
     });
 
@@ -921,6 +1048,7 @@ function renderPrevSpeakerPanel() {
     }).join("");
 }
 
+// Send finalized subtitle/style payload and transition back to progress polling.
 async function startRender() {
     const renderBtn = $("#renderBtn");
     if (renderBtn) renderBtn.disabled = true;
@@ -962,7 +1090,11 @@ async function startRender() {
     }
 }
 
-// ── Results ───────────────────────────────────────
+// ââ Results âââââââââââââââââââââââââââââââââââââââ
+/**
+ * Build final clip cards after rendering completes.
+ * Each card includes preview/download, trim controls, SEO helpers, and sharing actions.
+ */
 function showResults(job) {
     const section = $("#resultsSection");
     const grid = $("#clipsGrid");
@@ -1025,12 +1157,12 @@ function showResults(job) {
             let allThumbs = [];
             // Default thumbnail
             if (thumbUrl) {
-                allThumbs.push(`<img class="thumb-variant selected ${thumbClass}" src="${thumbUrl}" alt="default" title="Default thumbnail — Click to select" onclick="selectThumbnail('${job.id}', ${clip.clip_index}, '${clip.thumbnail}', this)" data-filename="${clip.thumbnail}" />`);
+                allThumbs.push(`<img class="thumb-variant selected ${thumbClass}" src="${thumbUrl}" alt="default" title="Default thumbnail â Click to select" onclick="selectThumbnail('${job.id}', ${clip.clip_index}, '${clip.thumbnail}', this)" data-filename="${clip.thumbnail}" />`);
             }
             // Variant thumbnails
             variants.forEach(v => {
                 const vUrl = `${API}/api/clip/${job.id}/thumb/${encodeURIComponent(v.filename)}`;
-                allThumbs.push(`<img class="thumb-variant ${thumbClass}" src="${vUrl}" alt="t=${v.timestamp}s" title="At ${v.timestamp}s — Click to select" onclick="selectThumbnail('${job.id}', ${clip.clip_index}, '${v.filename}', this)" data-filename="${v.filename}" />`);
+                allThumbs.push(`<img class="thumb-variant ${thumbClass}" src="${vUrl}" alt="t=${v.timestamp}s" title="At ${v.timestamp}s â Click to select" onclick="selectThumbnail('${job.id}', ${clip.clip_index}, '${v.filename}', this)" data-filename="${v.filename}" />`);
             });
             thumbHtml = `<div class="clip-thumbnail-section">
                 <div class="thumb-section-label">Thumbnails <span class="text-dim">(click to select, click selected to download)</span></div>
@@ -1045,7 +1177,7 @@ function showResults(job) {
             <div class="clip-body">
                 <div class="clip-header-row">
                     <h3>${escHtml(clip.title || `Clip ${clip.clip_index}`)}</h3>
-                    <span class="viral-badge ${viralClass}" title="${escHtml(viralReason)}">🔥 ${viralScore}</span>
+                    <span class="viral-badge ${viralClass}" title="${escHtml(viralReason)}">ðŸ¥ ${viralScore}</span>
                     ${sentiment ? `<span class="sentiment-tag">${escHtml(sentiment)}</span>` : ""}
                 </div>
                 <p class="clip-caption">${escHtml(clip.description || "")}</p>
@@ -1053,10 +1185,10 @@ function showResults(job) {
                 ${contextCard ? `<div class="context-card-preview"><span class="hook-label">Context:</span> ${escHtml(contextCard)}</div>` : ""}
 
                 ${(engagePred.comments_potential || bestTime.tiktok) ? `<div class="insight-row">
-                    ${engagePred.comments_potential ? `<span class="insight-chip" title="${escHtml(engagePred.predicted_hook || '')}">💬 ${engagePred.comments_potential}</span>` : ""}
-                    ${engagePred.share_potential ? `<span class="insight-chip">🔄 ${engagePred.share_potential}</span>` : ""}
-                    ${engagePred.save_potential ? `<span class="insight-chip">📌 ${engagePred.save_potential}</span>` : ""}
-                    ${bestTime.tiktok ? `<span class="insight-chip time-chip" title="TikTok: ${escHtml(bestTime.tiktok)}${bestTime.youtube ? ', YT: ' + escHtml(bestTime.youtube) : ''}">🕐 ${escHtml(bestTime.tiktok)}</span>` : ""}
+                    ${engagePred.comments_potential ? `<span class="insight-chip" title="${escHtml(engagePred.predicted_hook || '')}">ðŸ¬ ${engagePred.comments_potential}</span>` : ""}
+                    ${engagePred.share_potential ? `<span class="insight-chip">ðŸ ${engagePred.share_potential}</span>` : ""}
+                    ${engagePred.save_potential ? `<span class="insight-chip">ðŸŒ ${engagePred.save_potential}</span>` : ""}
+                    ${bestTime.tiktok ? `<span class="insight-chip time-chip" title="TikTok: ${escHtml(bestTime.tiktok)}${bestTime.youtube ? ', YT: ' + escHtml(bestTime.youtube) : ''}">ðŸ ${escHtml(bestTime.tiktok)}</span>` : ""}
                 </div>` : ""}
 
                 ${thumbHtml}
@@ -1064,17 +1196,17 @@ function showResults(job) {
                 <!-- Trim Controls -->
                 <div class="trim-controls">
                     <span class="trim-label">Trim:</span>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', -5)" title="-5s start">◂◂</button>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', -1)" title="-1s start">◂</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', -5)" title="-5s start">ââ</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', -1)" title="-1s start">â</button>
                     <span class="trim-time" id="trim-start-${clip.clip_index}">${fmtTime(clip.start)}</span>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', 1)" title="+1s start">▸</button>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', 5)" title="+5s start">▸▸</button>
-                    <span style="color:var(--text-dimmer);margin:0 .2rem">—</span>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', -5)" title="-5s end">◂◂</button>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', -1)" title="-1s end">◂</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', 1)" title="+1s start">â¸</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'start', 5)" title="+5s start">â¸â¸</button>
+                    <span style="color:var(--text-dimmer);margin:0 .2rem">â</span>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', -5)" title="-5s end">ââ</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', -1)" title="-1s end">â</button>
                     <span class="trim-time" id="trim-end-${clip.clip_index}">${fmtTime(clip.end)}</span>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', 1)" title="+1s end">▸</button>
-                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', 5)" title="+5s end">▸▸</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', 1)" title="+1s end">â¸</button>
+                    <button class="trim-btn" onclick="trimClip(${clip.clip_index}, 'end', 5)" title="+5s end">â¸â¸</button>
                 </div>
 
                 <div class="clip-actions">
@@ -1082,36 +1214,36 @@ function showResults(job) {
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:14px;height:14px"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                         Download
                     </a>
-                    <button onclick="openSubtitleEditor('${job.id}', ${clip.clip_index})" title="Edit subtitle text and timing">✏️ Edit Subs</button>
-                    ${seoFile ? `<a href="${API}/api/clip/${job.id}/${encodeURIComponent(seoFile)}/seo" class="btn ghost sm" download>📄 SEO File</a>` : ""}
-                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!', this)">📋 Title (EN)</button>` : ""}
-                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!', this)">📝 Caption (EN)</button>` : ""}
-                    ${socialId ? `<button onclick="copyText(\`${escJs(socialId)}\`, 'Judul disalin!', this)">📋 Judul (ID)</button>` : ""}
-                    ${captionId ? `<button onclick="copyText(\`${escJs(captionId)}\`, 'Caption disalin!', this)">📝 Caption (ID)</button>` : ""}
+                    <button onclick="openSubtitleEditor('${job.id}', ${clip.clip_index})" title="Edit subtitle text and timing">âœï¸ Edit Subs</button>
+                    ${seoFile ? `<a href="${API}/api/clip/${job.id}/${encodeURIComponent(seoFile)}/seo" class="btn ghost sm" download>ðŸ SEO File</a>` : ""}
+                    ${social ? `<button onclick="copyText(\`${escJs(social)}\`, 'Title copied!', this)">ðŸ Title (EN)</button>` : ""}
+                    ${caption ? `<button onclick="copyText(\`${escJs(caption)}\`, 'Caption copied!', this)">ðŸ Caption (EN)</button>` : ""}
+                    ${socialId ? `<button onclick="copyText(\`${escJs(socialId)}\`, 'Judul disalin!', this)">ðŸ Judul (ID)</button>` : ""}
+                    ${captionId ? `<button onclick="copyText(\`${escJs(captionId)}\`, 'Caption disalin!', this)">ðŸ Caption (ID)</button>` : ""}
                 </div>
 
                 <!-- SEO Copy Buttons -->
                 <div class="clip-actions seo-actions">
-                    ${seoDesc ? `<button onclick="copyText(\`${escJs(seoDesc)}\`, 'Description copied!', this)">📝 Description</button>` : ""}
-                    ${seoTags ? `<button onclick="copyText(\`${escJs(seoTags)}\`, 'Tags copied!', this)">🏷 Tags</button>` : ""}
-                    ${nicheHashtags ? `<button onclick="copyText(\`${escJs(nicheHashtags)}\`, 'Hashtags copied!', this)">🔖 Hashtags</button>` : ""}
-                    ${communityPost ? `<button onclick="copyText(\`${escJs(communityPost)}\`, 'Community post copied!', this)">💬 Community Post</button>` : ""}
-                    ${titleVariants.length > 0 ? `<button onclick="copyText(\`${escJs(titleVariants.join('\\n'))}\`, 'A/B titles copied!', this)">🔀 A/B Titles</button>` : ""}
+                    ${seoDesc ? `<button onclick="copyText(\`${escJs(seoDesc)}\`, 'Description copied!', this)">ðŸ Description</button>` : ""}
+                    ${seoTags ? `<button onclick="copyText(\`${escJs(seoTags)}\`, 'Tags copied!', this)">ðŸ· Tags</button>` : ""}
+                    ${nicheHashtags ? `<button onclick="copyText(\`${escJs(nicheHashtags)}\`, 'Hashtags copied!', this)">ðŸ Hashtags</button>` : ""}
+                    ${communityPost ? `<button onclick="copyText(\`${escJs(communityPost)}\`, 'Community post copied!', this)">ðŸ¬ Community Post</button>` : ""}
+                    ${titleVariants.length > 0 ? `<button onclick="copyText(\`${escJs(titleVariants.join('\\n'))}\`, 'A/B titles copied!', this)">ðŸ A/B Titles</button>` : ""}
                 </div>
 
                 <!-- Share buttons -->
                 <div class="share-row">
                     <button class="share-btn tiktok" onclick="shareTo('tiktok', ${clip.clip_index})">
-                        <span>▶</span> TikTok
+                        <span>â¶</span> TikTok
                     </button>
                     <button class="share-btn youtube" onclick="shareTo('youtube', ${clip.clip_index})">
-                        <span>▶</span> YouTube
+                        <span>â¶</span> YouTube
                     </button>
                     <button class="share-btn instagram" onclick="shareTo('instagram', ${clip.clip_index})">
-                        <span>▶</span> Instagram
+                        <span>â¶</span> Instagram
                     </button>
                     <button class="share-btn twitter" onclick="shareTo('twitter', ${clip.clip_index})">
-                        <span>▶</span> X / Twitter
+                        <span>â¶</span> X / Twitter
                     </button>
                 </div>
             </div>
@@ -1129,8 +1261,9 @@ function showResults(job) {
     $("#clipBtn").classList.remove("loading");
 }
 
-// ── Trim ──────────────────────────────────────────
+// ââ Trim ââââââââââââââââââââââââââââââââââââââââââ
 let _trimPending = {};
+// Adjust clip start/end from the result card and request backend to re-cut that clip only.
 async function trimClip(clipIndex, which, delta) {
     // Debounce: prevent rapid fire on same clip
     if (_trimPending[clipIndex]) return;
@@ -1203,7 +1336,8 @@ async function trimClip(clipIndex, which, delta) {
     }
 }
 
-// ── Share ──────────────────────────────────────────
+// ââ Share ââââââââââââââââââââââââââââââââââââââââââ
+// Prepares bilingual share text, copies it to clipboard, then opens target platform uploader.
 function shareTo(platform, clipIndex) {
     const clip = window._currentClips?.find((c) => c.clip_index === clipIndex);
     if (!clip) return;
@@ -1232,7 +1366,8 @@ function shareTo(platform, clipIndex) {
     }
 }
 
-// ── Watermark ─────────────────────────────────────
+// ââ Watermark âââââââââââââââââââââââââââââââââââââ
+// Upload a logo image used as optional watermark overlay during final rendering.
 async function uploadWatermark(input) {
     const file = input.files?.[0];
     if (!file) return;
@@ -1271,6 +1406,7 @@ function resetSubColor() {
     if (el) el.value = "#ffffff";
 }
 
+// Remove saved watermark from server and reset related UI state.
 async function removeWatermark() {
     try {
         await fetch(`${API}/api/watermark`, { method: "DELETE" });
@@ -1302,7 +1438,7 @@ async function checkWatermark() {
     } catch (err) { /* ignore */ }
 }
 
-// ── Thumbnail Download & Selection ────────────────
+// ââ Thumbnail Download & Selection ââââââââââââââââ
 function downloadThumb(url) {
     const a = document.createElement("a");
     a.href = url;
@@ -1311,6 +1447,7 @@ function downloadThumb(url) {
     showToast("Thumbnail downloaded!");
 }
 
+// Persist selected thumbnail variant for a specific clip and update card selection state.
 async function selectThumbnail(jobId, clipIndex, thumbFilename, imgEl) {
     // If already selected, download it instead
     if (imgEl.classList.contains("selected")) {
@@ -1337,13 +1474,13 @@ async function selectThumbnail(jobId, clipIndex, thumbFilename, imgEl) {
     }
 }
 
-// ── Download All ──────────────────────────────────
+// ââ Download All ââââââââââââââââââââââââââââââââââ
 function downloadAll() {
     if (!currentJobId) return;
     window.location.href = `${API}/api/download-all/${currentJobId}`;
 }
 
-// ── History ───────────────────────────────────────
+// ââ History âââââââââââââââââââââââââââââââââââââââ
 function toggleHistory() {
     historyVisible = !historyVisible;
     const section = $("#historySection");
@@ -1360,6 +1497,7 @@ function toggleHistory() {
     }
 }
 
+// Load previously completed jobs so user can reopen rendered outputs without rerunning pipeline.
 async function loadHistory() {
     try {
         const res = await fetch(`${API}/api/history`);
@@ -1412,6 +1550,7 @@ async function clearHistory() {
     }
 }
 
+// Restore one historical job into current UI context and show available outputs.
 async function viewJobFromHistory(jobId) {
     try {
         const res = await fetchWithTimeout(`${API}/api/job/${jobId}`, {}, 10000);
@@ -1443,7 +1582,7 @@ async function viewJobFromHistory(jobId) {
     }
 }
 
-// ── Error ─────────────────────────────────────────
+// ââ Error âââââââââââââââââââââââââââââââââââââââââ
 function showError(msg) {
     hide($("#progressSection"));
     hide($("#previewSection"));
@@ -1453,7 +1592,7 @@ function showError(msg) {
     $("#clipBtn").classList.remove("loading");
 }
 
-// ── Reset ─────────────────────────────────────────
+// ââ Reset âââââââââââââââââââââââââââââââââââââââââ
 function resetUI() {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
@@ -1483,7 +1622,7 @@ function resetUI() {
     });
 }
 
-// ── Util ──────────────────────────────────────────
+// ââ Util ââââââââââââââââââââââââââââââââââââââââââ
 function escHtml(str) {
     const div = document.createElement("div");
     div.textContent = str || "";
@@ -1494,7 +1633,7 @@ function escJs(str) {
     return (str || "").replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$/g, "\\$");
 }
 
-// ── Keyboard shortcuts ───────────────────────────
+// ââ Keyboard shortcuts âââââââââââââââââââââââââââ
 document.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && e.target.id === "videoUrl") {
         e.preventDefault();
@@ -1506,23 +1645,54 @@ document.addEventListener("keydown", (e) => {
     }
 });
 
-// ── Init ──────────────────────────────────────────
+// ââ Init ââââââââââââââââââââââââââââââââââââââââââ
 document.addEventListener("DOMContentLoaded", () => {
+    const navViews = [
+        ["workspaceToggle", "workspaceView", "Workspace", "Use a YouTube link or local video file to generate subbed clips automatically."],
+        ["webhookToggle", "webhookSection", "Webhooks", "Configure webhook endpoints for pipeline notifications."],
+        ["historyToggle", "historySection", "History", "View past generated clips and operations."],
+    ];
+
+    navViews.forEach(([btnId, sectionId, title, subtitle]) => {
+        const btn = document.getElementById(btnId);
+        if (!btn) return;
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            switchView(sectionId, btnId, title, subtitle);
+        });
+    });
+
+    // Delegated fallback in case inline handlers/listeners fail in some environments.
+    const sidebar = document.querySelector(".sidebar");
+    if (sidebar) {
+        sidebar.addEventListener("click", (e) => {
+            const btn = e.target.closest(".nav-btn");
+            if (!btn?.id) return;
+            const config = navViews.find(([btnId]) => btnId === btn.id);
+            if (!config) return;
+            e.preventDefault();
+            switchView(config[1], config[0], config[2], config[3]);
+        });
+    }
+
     // Check URL params for auto-paste
     const params = new URLSearchParams(window.location.search);
     const url = params.get("url");
     if (url) {
         $("#videoUrl").value = url;
     }
+    const localInput = $("#videoFile");
+    if (localInput) onLocalVideoSelected(localInput);
     // Check if a watermark is already uploaded
     checkWatermark();
     // Load saved templates
     refreshTemplateList();
 
-    // ── Restore previous job on refresh ──────────────
-    restoreLastJob();
+    // ââ Restore previous job on refresh ââââââââââââââ
+    switchView('workspaceView', 'workspaceToggle', 'Workspace', 'Use a YouTube link or local video file to generate subbed clips automatically.'); restoreLastJob();
 });
 
+// Recover in-progress/completed jobs after page refresh using localStorage job id.
 async function restoreLastJob() {
     const savedJobId = localStorage.getItem("clipper_currentJobId");
     if (!savedJobId) return;
@@ -1551,7 +1721,7 @@ async function restoreLastJob() {
             case "analyzing":
             case "downloading":
             case "clipping":
-                // Job still in progress — resume polling
+                // Job still in progress â resume polling
                 show($("#progressSection"));
                 updateProgress(job);
                 startPolling();
@@ -1563,7 +1733,7 @@ async function restoreLastJob() {
                 showSubtitlePreview(job);
                 break;
             default:
-                // Unknown or terminal error state — clean up
+                // Unknown or terminal error state â clean up
                 localStorage.removeItem("clipper_currentJobId");
                 break;
         }
@@ -1573,7 +1743,8 @@ async function restoreLastJob() {
     }
 }
 
-// ── Settings Templates (localStorage) ─────────────
+// ââ Settings Templates (localStorage) âââââââââââââ
+// Capture current form settings into a serializable object for template save/reuse.
 function getSettingsSnapshot() {
     return {
         numClips: $("#numClips").value,
@@ -1582,16 +1753,12 @@ function getSettingsSnapshot() {
         aspectRatio: $("#aspectRatio").value,
         subLanguage: $("#subLanguage").value,
         sourceLang: $("#sourceLang")?.value || "auto",
+        speechModel: $("#speechModel")?.value || "whisperx",
         cropStyle: $("#cropStyle").value,
         speakerDetect: $("#speakerDetect").value,
         speakerColors: getSpeakerColorsFromSettings(),
         subColor: $("#subColor").value,
-        funnyEdit: $("#funnyEdit").value,
         credits: $("#creditsToggle").value,
-        deadAirSkip: $("#deadAirSkip").value,
-        curiosityLoop: $("#curiosityLoop").value,
-        jumpCut: $("#jumpCut").value,
-        emojiSubs: $("#emojiSubs").value,
         customPrompt: $("#customPrompt").value,
     };
 }
@@ -1603,6 +1770,7 @@ function applySettings(s) {
     if (s.aspectRatio) $("#aspectRatio").value = s.aspectRatio;
     if (s.subLanguage) $("#subLanguage").value = s.subLanguage;
     if (s.sourceLang && $("#sourceLang")) $("#sourceLang").value = s.sourceLang;
+    if (s.speechModel && $("#speechModel")) $("#speechModel").value = s.speechModel;
     if (s.cropStyle) $("#cropStyle").value = s.cropStyle;
     if (s.speakerDetect) $("#speakerDetect").value = s.speakerDetect;
     toggleSpeakerColors();
@@ -1614,21 +1782,17 @@ function applySettings(s) {
                 const row = document.createElement("div");
                 row.className = "speaker-color-row";
                 row.dataset.spk = i;
-                row.innerHTML = `<span class="spk-label">${label}</span><input type="color" class="spk-color" value="${color}" onchange="onSpeakerColorChange()" /><button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">✕</button>`;
+                row.innerHTML = `<span class="spk-label">${label}</span><input type="color" class="spk-color" value="${color}" onchange="onSpeakerColorChange()" /><button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">âœ</button>`;
                 list.appendChild(row);
             });
         }
     }
     if (s.subColor) $("#subColor").value = s.subColor;
-    if (s.funnyEdit) $("#funnyEdit").value = s.funnyEdit;
     if (s.credits) $("#creditsToggle").value = s.credits;
-    if (s.deadAirSkip) $("#deadAirSkip").value = s.deadAirSkip;
-    if (s.curiosityLoop) $("#curiosityLoop").value = s.curiosityLoop;
-    if (s.jumpCut) $("#jumpCut").value = s.jumpCut;
-    if (s.emojiSubs) $("#emojiSubs").value = s.emojiSubs;
     if (s.customPrompt !== undefined) $("#customPrompt").value = s.customPrompt;
 }
 
+// Save current settings snapshot under a user-defined template name in localStorage.
 function saveTemplate() {
     const name = prompt("Template name:");
     if (!name || !name.trim()) return;
@@ -1652,6 +1816,7 @@ function loadTemplate(name) {
     $("#templateSelect").value = "";
 }
 
+// Remove selected saved template from localStorage.
 function deleteTemplate() {
     const sel = $("#templateSelect");
     const name = sel.value;
@@ -1663,11 +1828,12 @@ function deleteTemplate() {
     showToast(`Template "${name}" deleted`);
 }
 
+// Rebuild template dropdown options from localStorage.
 function refreshTemplateList() {
     const sel = $("#templateSelect");
     if (!sel) return;
     const templates = JSON.parse(localStorage.getItem("clipper_templates") || "{}");
-    sel.innerHTML = '<option value="">— Load template —</option>';
+    sel.innerHTML = '<option value="">â Load template â</option>';
     Object.keys(templates).forEach(name => {
         const opt = document.createElement("option");
         opt.value = name;
@@ -1676,7 +1842,7 @@ function refreshTemplateList() {
     });
 }
 
-// ── Trending Scanner ──────────────────────────────
+// ââ Trending Scanner ââââââââââââââââââââââââââââââ
 let trendingVisible = false;
 
 function toggleTrending() {
@@ -1694,6 +1860,7 @@ function toggleTrending() {
     }
 }
 
+// Fetch trending seed videos to help users discover source content ideas quickly.
 async function loadTrending() {
     const grid = $("#trendingGrid");
     grid.innerHTML = '<p class="dim">Loading trending videos...</p>';
@@ -1713,7 +1880,7 @@ async function loadTrending() {
             el.innerHTML = `
                 <div class="trending-info">
                     <h4>${escHtml(v.title || "")}</h4>
-                    <p class="dim">${escHtml(v.channel || "")} ${viewsStr ? `· ${viewsStr}` : ""}</p>
+                    <p class="dim">${escHtml(v.channel || "")} ${viewsStr ? `Â· ${viewsStr}` : ""}</p>
                 </div>
                 <button class="btn ghost sm" onclick="useTrendingUrl('${escJs(v.url || "")}')">Clip it</button>
             `;
@@ -1728,10 +1895,10 @@ function useTrendingUrl(url) {
     if (!url) return;
     $("#videoUrl").value = url;
     window.scrollTo({ top: 0, behavior: "smooth" });
-    showToast("URL pasted — click Clip it!");
+    showToast("URL pasted â click Clip it!");
 }
 
-// ── Branding Kit ──────────────────────────────────
+// ââ Branding Kit ââââââââââââââââââââââââââââââââââ
 let brandingVisible = false;
 
 function toggleBranding() {
@@ -1766,6 +1933,7 @@ async function loadBranding() {
     }
 }
 
+// Persist channel branding defaults used to prefill clip settings.
 async function saveBranding() {
     const branding = {
         channel_name: $("#brandChannelName").value.trim(),
@@ -1787,6 +1955,7 @@ async function saveBranding() {
     }
 }
 
+// Apply saved branding defaults into active workspace controls.
 function applyBrandingToSettings() {
     const subColor = $("#brandSubColor")?.value;
     const subStyle = $("#brandSubStyle")?.value;
@@ -1801,7 +1970,7 @@ function applyBrandingToSettings() {
     showToast("Branding applied to settings!");
 }
 
-// ── #105 Webhook Notifications ────────────────────
+// ââ #105 Webhook Notifications ââââââââââââââââââââ
 let webhookVisible = false;
 
 function toggleWebhooks() {
@@ -1819,6 +1988,7 @@ function toggleWebhooks() {
     }
 }
 
+// Pull webhook config values from backend and populate settings form fields.
 async function loadWebhooks() {
     try {
         const res = await fetch(`${API}/api/webhooks`);
@@ -1833,6 +2003,7 @@ async function loadWebhooks() {
     }
 }
 
+// Save webhook destinations and enable flags for job notifications.
 async function saveWebhooks() {
     const config = {
         enabled: $("#webhookEnabled").value === "on",
@@ -1853,9 +2024,10 @@ async function saveWebhooks() {
     }
 }
 
+// Trigger a synthetic webhook event so users can verify endpoint delivery.
 async function testWebhook() {
     try {
-        showToast("Sending test…");
+        showToast("Sending testâ¦");
         const res = await fetch(`${API}/api/webhooks/test`, { method: "POST" });
         const data = await res.json();
         if (data.error) throw new Error(data.error);
@@ -1865,12 +2037,13 @@ async function testWebhook() {
     }
 }
 
-// ── #92 Smart Recap Generator ─────────────────────
+// ââ #92 Smart Recap Generator âââââââââââââââââââââ
+// Request an AI-generated short recap based on current job transcript and metadata.
 async function generateRecap() {
     if (!currentJobId) return showToast("No active job");
 
     const container = $("#recapContainer");
-    container.innerHTML = `<div class="card recap-card"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Generating 60s recap script…</p></div>`;
+    container.innerHTML = `<div class="card recap-card"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Generating 60s recap scriptâ¦</p></div>`;
     show(container);
     container.scrollIntoView({ behavior: "smooth" });
 
@@ -1889,16 +2062,16 @@ async function generateRecap() {
         container.innerHTML = `
             <div class="card recap-card">
                 <div class="card-head">
-                    <h3>📝 Smart Recap</h3>
+                    <h3>ðŸ Smart Recap</h3>
                     <div class="head-actions">
-                        <button class="btn ghost sm" onclick="copyText(\`${escJs(r.recap_script || '')}\`, 'Script copied!', this)">📋 Copy Script</button>
-                        <button class="btn ghost sm" onclick="hide($('#recapContainer'))">✕</button>
+                        <button class="btn ghost sm" onclick="copyText(\`${escJs(r.recap_script || '')}\`, 'Script copied!', this)">ðŸ Copy Script</button>
+                        <button class="btn ghost sm" onclick="hide($('#recapContainer'))">âœ</button>
                     </div>
                 </div>
                 <div class="recap-meta">
-                    <span class="insight-chip">📝 ${r.word_count || '?'} words</span>
-                    <span class="insight-chip">⏱ ~${r.estimated_duration_seconds || '?'}s</span>
-                    <span class="insight-chip">🌐 ${r.language || '?'}</span>
+                    <span class="insight-chip">ðŸ ${r.word_count || '?'} words</span>
+                    <span class="insight-chip">â± ~${r.estimated_duration_seconds || '?'}s</span>
+                    <span class="insight-chip">ðŸŒ ${r.language || '?'}</span>
                 </div>
                 <div class="recap-hook"><strong>Hook:</strong> ${escHtml(r.hook_line || '')}</div>
                 <div class="recap-script">${escHtml(r.recap_script || '')}</div>
@@ -1911,7 +2084,7 @@ async function generateRecap() {
     }
 }
 
-// ── #103 Viral Pattern Analyzer ───────────────────
+// ââ #103 Viral Pattern Analyzer âââââââââââââââââââ
 let viralVisible = false;
 
 function toggleViralPatterns() {
@@ -1928,6 +2101,7 @@ function toggleViralPatterns() {
     }
 }
 
+// Analyze external trend samples and summarize reusable title/hook/theme patterns.
 async function analyzeViralPatterns() {
     const loading = $("#viralLoading");
     const results = $("#viralResults");
@@ -1979,7 +2153,7 @@ async function analyzeViralPatterns() {
 
         // Format breakdown
         const formats = (a.format_breakdown || []).map(f =>
-            `<span class="insight-chip">${escHtml(f.format)} ${f.percentage || '?'}% ${f.trending_direction === 'up' ? '📈' : f.trending_direction === 'down' ? '📉' : '➡️'}</span>`
+            `<span class="insight-chip">${escHtml(f.format)} ${f.percentage || '?'}% ${f.trending_direction === 'up' ? 'ðŸˆ' : f.trending_direction === 'down' ? 'ðŸ' : 'âž¡ï¸'}</span>`
         ).join(" ");
 
         // Recommendations
@@ -1993,33 +2167,33 @@ async function analyzeViralPatterns() {
                 <div class="viral-summary">${escHtml(a.overall_trend_summary || '')}</div>
 
                 <div class="viral-section">
-                    <h4>⏱ Duration Sweet Spot</h4>
+                    <h4>â± Duration Sweet Spot</h4>
                     <p>Target: <strong>${escHtml(dur.sweet_spot || 'N/A')}</strong></p>
                     <p class="dim small">${escHtml(dur.recommendation || '')}</p>
                 </div>
 
                 <div class="viral-section">
-                    <h4>📊 Format Breakdown</h4>
+                    <h4>ðŸŠ Format Breakdown</h4>
                     <div class="insight-row">${formats}</div>
                 </div>
 
                 <div class="viral-section">
-                    <h4>📝 Title Patterns</h4>
+                    <h4>ðŸ Title Patterns</h4>
                     ${titlePatterns}
                 </div>
 
                 <div class="viral-section">
-                    <h4>🎣 Hook Strategies</h4>
+                    <h4>ðŸŽ£ Hook Strategies</h4>
                     ${hooks}
                 </div>
 
                 <div class="viral-section">
-                    <h4>🎯 Content Themes</h4>
+                    <h4>ðŸŽ¯ Content Themes</h4>
                     ${themes}
                 </div>
 
                 <div class="viral-section">
-                    <h4>🚀 Actionable Recommendations</h4>
+                    <h4>ðŸš Actionable Recommendations</h4>
                     <ul>${recs}</ul>
                 </div>
             </div>
@@ -2031,7 +2205,7 @@ async function analyzeViralPatterns() {
     }
 }
 
-// ── #102 Niche Gap Finder ─────────────────────────
+// ââ #102 Niche Gap Finder âââââââââââââââââââââââââ
 let nicheVisible = false;
 
 function toggleNicheGap() {
@@ -2048,6 +2222,7 @@ function toggleNicheGap() {
     }
 }
 
+// Generate market-gap suggestions (topics, angles, keywords) for a chosen niche.
 async function findNicheGaps() {
     const niche = $("#nicheInput").value.trim();
     if (!niche) return showToast("Enter a niche first!");
@@ -2077,7 +2252,7 @@ async function findNicheGaps() {
             <div class="pattern-item">
                 <div class="gap-header">
                     <strong>${escHtml(g.topic)}</strong>
-                    <span class="viral-badge ${g.opportunity_score >= 80 ? 'viral-fire' : g.opportunity_score >= 60 ? 'viral-high' : 'viral-mid'}">🎯 ${g.opportunity_score}</span>
+                    <span class="viral-badge ${g.opportunity_score >= 80 ? 'viral-fire' : g.opportunity_score >= 60 ? 'viral-high' : 'viral-mid'}">ðŸŽ¯ ${g.opportunity_score}</span>
                 </div>
                 <p class="dim small">${escHtml(g.reasoning || '')}</p>
                 ${(g.suggested_titles || []).map(t => `<p class="dim small" style="font-style:italic">"${escHtml(t)}"</p>`).join("")}
@@ -2115,7 +2290,7 @@ async function findNicheGaps() {
 
         // Trending subtopics
         const subtopics = (a.trending_subtopics || []).map(s => `
-            <span class="insight-chip">${escHtml(s.subtopic)} ${s.growth_direction === 'rising' ? '📈' : s.growth_direction === 'declining' ? '📉' : '➡️'}</span>
+            <span class="insight-chip">${escHtml(s.subtopic)} ${s.growth_direction === 'rising' ? 'ðŸˆ' : s.growth_direction === 'declining' ? 'ðŸ' : 'âž¡ï¸'}</span>
         `).join(" ");
 
         results.innerHTML = `
@@ -2123,27 +2298,27 @@ async function findNicheGaps() {
                 <div class="viral-summary">${escHtml(a.overall_assessment || '')}</div>
 
                 <div class="viral-section">
-                    <h4>📈 Trending Subtopics</h4>
+                    <h4>ðŸˆ Trending Subtopics</h4>
                     <div class="insight-row">${subtopics}</div>
                 </div>
 
                 <div class="viral-section">
-                    <h4>🎯 Content Gaps (High Opportunity)</h4>
+                    <h4>ðŸŽ¯ Content Gaps (High Opportunity)</h4>
                     ${gaps}
                 </div>
 
                 <div class="viral-section">
-                    <h4>🚀 Viral Angles</h4>
+                    <h4>ðŸš Viral Angles</h4>
                     ${angles}
                 </div>
 
                 <div class="viral-section">
-                    <h4>🔑 Low-Competition Keywords</h4>
+                    <h4>ðŸ Low-Competition Keywords</h4>
                     ${keywords}
                 </div>
 
                 <div class="viral-section">
-                    <h4>👥 Underserved Audiences</h4>
+                    <h4>ðŸ¥ Underserved Audiences</h4>
                     ${audiences}
                 </div>
             </div>
@@ -2155,7 +2330,7 @@ async function findNicheGaps() {
     }
 }
 
-// ── Subtitle Editor ──────────────────────────────────────────────────────────
+// ââ Subtitle Editor ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
 
 let _subEditorJobId = null;
 let _subEditorClipIndex = null;
@@ -2168,6 +2343,10 @@ let _subEditorSpeakers = [];        // ["Speaker 1", "Speaker 2", ...]
 let _subEditorSpeakerColors = {};   // { "Speaker 1": "#00ffff", ... }
 let _subEditorSpeakerDetect = false;
 
+/**
+ * Open per-clip subtitle editor modal.
+ * Loads editable chunks from backend and wires timeline/list interactions.
+ */
 async function openSubtitleEditor(jobId, clipIndex) {
     _subEditorJobId = jobId;
     _subEditorClipIndex = clipIndex;
@@ -2190,10 +2369,10 @@ async function openSubtitleEditor(jobId, clipIndex) {
         <div class="sub-editor-backdrop" onclick="closeSubtitleEditor()"></div>
         <div class="sub-editor-panel">
             <div class="sub-editor-header">
-                <h3>✏️ Edit Subtitles — Clip ${clipIndex}</h3>
+                <h3>âœï¸ Edit Subtitles â Clip ${clipIndex}</h3>
                 <div class="sub-editor-head-actions">
                     <button class="btn ghost sm" onclick="addSubtitleChunk()" title="Add a new subtitle line">+ Add Line</button>
-                    <button class="btn ghost sm" onclick="closeSubtitleEditor()">✕ Close</button>
+                    <button class="btn ghost sm" onclick="closeSubtitleEditor()">âœ Close</button>
                 </div>
             </div>
 
@@ -2212,14 +2391,14 @@ async function openSubtitleEditor(jobId, clipIndex) {
                     <div class="sub-timeline-time sub-timeline-time-right" id="subTimelineTotal">0:00</div>
                 </div>
                 <div class="sub-timeline-legend">
-                    <span>🎯 Click timeline to seek • Click block to select • Drag edges to adjust timing</span>
+                    <span>ðŸŽ¯ Click timeline to seek â¢ Click block to select â¢ Drag edges to adjust timing</span>
                 </div>
             </div>
 
             <!-- Speaker color config (shown when multi-speaker detected) -->
             <div id="subEditorSpeakerPanel" class="sub-speaker-panel" style="display:none">
                 <div class="sub-speaker-panel-header">
-                    <span>🎤 Speaker Colors</span>
+                    <span>ðŸŽ¤ Speaker Colors</span>
                     <button class="btn ghost sm" onclick="addEditorSpeaker()">+ Speaker</button>
                 </div>
                 <div id="subEditorSpeakerList" class="sub-speaker-list"></div>
@@ -2227,7 +2406,7 @@ async function openSubtitleEditor(jobId, clipIndex) {
 
             <p class="sub-editor-hint">Edit text, adjust timing, assign speaker, or delete wrong lines.</p>
             <div id="subEditorList" class="sub-editor-list">
-                <div class="sub-editor-loading"><div class="spinner"></div><span>Loading subtitles…</span></div>
+                <div class="sub-editor-loading"><div class="spinner"></div><span>Loading subtitlesâ¦</span></div>
             </div>
             <div class="sub-editor-footer">
                 <span class="sub-editor-status" id="subEditorStatus"></span>
@@ -2291,8 +2470,9 @@ function fmtTimeSub(s) {
     return `${m}:${sec.toString().padStart(2, "0")}.${cs}`;
 }
 
-// ── Speaker panel in editor ──────────────────────────────────────────────────
+// ââ Speaker panel in editor ââââââââââââââââââââââââââââââââââââââââââââââââââ
 
+// Render per-speaker color controls used by timeline blocks and subtitle rows.
 function renderEditorSpeakerPanel() {
     const panel = document.getElementById("subEditorSpeakerPanel");
     const list = document.getElementById("subEditorSpeakerList");
@@ -2333,8 +2513,9 @@ function getSpeakerColor(speaker) {
     return _subEditorSpeakerColors[speaker] || "#ffffff";
 }
 
-// ── Timeline rendering ───────────────────────────────────────────────────────
+// ââ Timeline rendering âââââââââââââââââââââââââââââââââââââââââââââââââââââââ
 
+// Render draggable subtitle blocks on timeline based on chunk start/end values.
 function renderTimelineBlocks() {
     const container = document.getElementById("subTimelineBlocks");
     if (!container) return;
@@ -2382,6 +2563,7 @@ function hexToRgba(hex, alpha) {
     return `rgba(${r},${g},${b},${alpha})`;
 }
 
+// Sync list highlight and video seek position when user selects a subtitle chunk.
 function selectSubChunk(idx) {
     _subEditorSelected = idx;
     renderTimelineBlocks();
@@ -2401,7 +2583,7 @@ function selectSubChunk(idx) {
     }
 }
 
-// ── Playhead tracking ────────────────────────────────────────────────────────
+// ââ Playhead tracking ââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
 
 function startPlayheadLoop() {
     stopPlayheadLoop();
@@ -2419,6 +2601,7 @@ function stopPlayheadLoop() {
     }
 }
 
+// Keep playhead position and currently playing subtitle row in sync with video time.
 function updatePlayhead() {
     const video = document.getElementById("subEditorVideo");
     const playhead = document.getElementById("subPlayhead");
@@ -2444,8 +2627,9 @@ function updatePlayhead() {
     });
 }
 
-// ── Timeline click to seek ──────────────────────────────────────────────────
+// ââ Timeline click to seek ââââââââââââââââââââââââââââââââââââââââââââââââââ
 
+// Seek preview video by clicking empty timeline area; block clicks are handled separately.
 function onTimelineMouseDown(e) {
     // If it's a block handle drag, don't seek
     if (e.target.classList.contains("sub-block-handle")) return;
@@ -2465,8 +2649,9 @@ function onTimelineMouseDown(e) {
     updatePlayhead();
 }
 
-// ── Block drag to adjust timing ─────────────────────────────────────────────
+// ââ Block drag to adjust timing âââââââââââââââââââââââââââââââââââââââââââââ
 
+// Begin drag state for left/right handles used to retime subtitle boundaries.
 function startBlockDrag(e, idx, field) {
     e.preventDefault();
     e.stopPropagation();
@@ -2520,8 +2705,9 @@ function stopBlockDrag() {
     document.body.style.userSelect = "";
 }
 
-// ── Subtitle list rendering ─────────────────────────────────────────────────
+// ââ Subtitle list rendering âââââââââââââââââââââââââââââââââââââââââââââââââ
 
+// Render editable subtitle rows (time, speaker, text) from in-memory chunk model.
 function renderSubtitleEditor() {
     const list = document.getElementById("subEditorList");
     if (!_subEditorChunks.length) {
@@ -2560,7 +2746,7 @@ function renderSubtitleEditor() {
             <input type="number" class="sub-col-time sub-input" value="${chunk.end}" step="0.1" min="0" max="${_subEditorDuration}" onchange="updateSubChunk(${i}, 'end', this.value)" onclick="event.stopPropagation()" />
             ${speakerCol}
             <input type="text" class="sub-col-text sub-input" value="${safeText}" onchange="updateSubChunk(${i}, 'text', this.value)" onclick="event.stopPropagation()" />
-            <button class="sub-del-btn" onclick="event.stopPropagation();deleteSubChunk(${i})" title="Delete this line">🗑</button>
+            <button class="sub-del-btn" onclick="event.stopPropagation();deleteSubChunk(${i})" title="Delete this line">ðŸ</button>
         </div>`;
     });
 
@@ -2585,6 +2771,7 @@ function deleteSubChunk(idx) {
     renderTimelineBlocks();
 }
 
+// Append a starter subtitle line after the last known timestamp.
 function addSubtitleChunk() {
     const lastEnd = _subEditorChunks.length > 0
         ? _subEditorChunks[_subEditorChunks.length - 1].end
@@ -2613,11 +2800,12 @@ function closeSubtitleEditor() {
     _subEditorSpeakerColors = {};
 }
 
+// Persist edited subtitle chunks and trigger backend re-render for the selected clip.
 async function saveSubtitleEdits() {
     const saveBtn = document.getElementById("subEditorSaveBtn");
     const status = document.getElementById("subEditorStatus");
     saveBtn.disabled = true;
-    status.textContent = "Re-rendering clip with edited subtitles…";
+    status.textContent = "Re-rendering clip with edited subtitlesâ¦";
     status.className = "sub-editor-status active";
 
     // Filter out empty text and sort by start time
@@ -2650,7 +2838,7 @@ async function saveSubtitleEdits() {
             return;
         }
 
-        status.textContent = "✅ Subtitles saved & clip re-rendered!";
+        status.textContent = "âœ Subtitles saved & clip re-rendered!";
         status.className = "sub-editor-status success";
 
         // Refresh video in the clip card
@@ -2678,7 +2866,7 @@ async function saveSubtitleEdits() {
     }
 }
 
-// ── Settings: Speaker Color Panel ────────────────────────────────────────────
+// ââ Settings: Speaker Color Panel ââââââââââââââââââââââââââââââââââââââââââââ
 
 function toggleSpeakerColors() {
     const sel = document.getElementById("speakerDetect");
@@ -2700,13 +2888,13 @@ function addSpeakerSlot() {
     row.innerHTML = `
         <span class="spk-label">Speaker ${count + 1}</span>
         <input type="color" class="spk-color" value="${color}" onchange="onSpeakerColorChange()" />
-        <button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">✕</button>
+        <button class="spk-remove" onclick="this.parentElement.remove()" title="Remove">âœ</button>
     `;
     list.appendChild(row);
 }
 
 function onSpeakerColorChange() {
-    // Settings panel color change — just updates the inputs, collected at submit time
+    // Settings panel color change â just updates the inputs, collected at submit time
 }
 
 function getSpeakerColorsFromSettings() {
@@ -2720,7 +2908,7 @@ function getSpeakerColorsFromSettings() {
     return colors;
 }
 
-// ── Initialization & UX ──────────────────────────────────────────
+// ââ Initialization & UX ââââââââââââââââââââââââââââââââââââââââââ
 document.addEventListener("DOMContentLoaded", () => {
     const urlInput = document.getElementById("videoUrl");
     const clearBtn = document.getElementById("clearUrlBtn");
@@ -2747,3 +2935,4 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 });
+

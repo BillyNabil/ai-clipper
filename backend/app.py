@@ -1,6 +1,18 @@
+"""AI Clipper backend.
+
+High-level flow:
+1) /api/clip or /api/clip/upload creates a job and starts analyze thread.
+2) process_job_analyze() prepares transcript + AI clip suggestions.
+3) /api/job/<id>/confirm starts process_job_clip() and builds subtitle preview data.
+4) /api/job/<id>/render starts _cut_and_finalize_clips() for final files.
+5) Frontend polls /api/job/<id> to drive UI state transitions.
+"""
+
 import os
 import re
 import json
+import csv
+import io
 import uuid
 import glob
 import shutil
@@ -9,9 +21,11 @@ import socket
 import random
 import tempfile
 from pathlib import Path
-from flask import Flask, request, jsonify, send_from_directory, send_file
+from flask import Flask, request, jsonify, send_from_directory, send_file, Response
 from flask_cors import CORS
 from dotenv import load_dotenv
+from werkzeug.utils import secure_filename
+from werkzeug.exceptions import RequestEntityTooLarge
 from google import genai
 from google.genai import types as genai_types
 from youtube_transcript_api import YouTubeTranscriptApi
@@ -48,17 +62,8 @@ def _apply_rate_limit_opts(ydl_opts: dict) -> dict:
     ydl_opts.setdefault("sleep_interval_requests", 1)
     # Enable EJS remote component solver for YouTube n-challenge (required since 2025)
     ydl_opts.setdefault("remote_components", {"ejs:github"})
-    # Use cookies file if available (logged-in session avoids bot detection)
-    cookies_path = os.path.join(os.path.dirname(__file__), "cookies.txt")
-    if os.path.exists(cookies_path):
-        ydl_opts["cookiefile"] = cookies_path
-    elif not ydl_opts.get("cookiesfrombrowser"):
-        # Fall back to reading cookies directly from an installed browser
-        # Set COOKIES_BROWSER=chrome (or firefox/edge/brave) in .env
-        browser = os.getenv("COOKIES_BROWSER", "").strip().lower()
-        if browser:
-            ydl_opts["cookiesfrombrowser"] = (browser,)
-            print(f"🍪 Using cookies from browser: {browser}")
+    # Cookie-based auth is intentionally disabled.
+    # This app runs yt-dlp using anonymous session settings only.
     # Randomize user-agent to look like a real browser
     ydl_opts.setdefault("headers", {})
     if isinstance(ydl_opts.get("headers"), dict):
@@ -91,6 +96,12 @@ socket.getaddrinfo = _cached_getaddrinfo
 
 app = Flask(__name__, static_folder="../frontend", static_url_path="")
 CORS(app)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024  # 2 GB upload cap
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_large_upload(_e):
+    return jsonify({"error": "File too large. Maximum upload size is 2 GB."}), 413
 
 # Configuration
 def _load_api_keys() -> list[str]:
@@ -123,8 +134,14 @@ DOWNLOADS_DIR = Path("downloads")
 CLIPS_DIR.mkdir(exist_ok=True)
 DOWNLOADS_DIR.mkdir(exist_ok=True)
 HISTORY_FILE = Path("jobs_history.json")
+EXPERIMENT_LOG_FILE = Path("experiment_runs.jsonl")
 WATERMARK_DIR = Path("watermarks")
 WATERMARK_DIR.mkdir(exist_ok=True)
+
+MAX_LOCAL_VIDEO_BYTES = 2 * 1024 * 1024 * 1024
+ALLOWED_LOCAL_VIDEO_EXTS = {
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpg", ".mpeg", ".wmv"
+}
 
 # ─── Translation Cache ────────────────────────────────────────────────────────
 import hashlib
@@ -362,6 +379,7 @@ SPEAKER_COLORS = [
 # In-memory job store (with thread-safe lock)
 jobs = {}
 jobs_lock = threading.Lock()
+experiments_lock = threading.Lock()
 
 
 # ─── Job Persistence ─────────────────────────────────────────────────────────
@@ -675,6 +693,88 @@ def save_to_history(job: dict):
             json.dump(history, f, indent=2)
     except Exception as e:
         print(f"⚠️ Could not save history: {e}")
+
+
+def _build_experiment_row(job: dict, outcome: str) -> dict:
+    """Build one thesis-friendly experiment row from current job state."""
+    created_at = float(job.get("created_at") or time.time())
+    finished_at = time.time()
+    selected_clip_count = len(job.get("_selected_clips", []))
+    if not selected_clip_count and isinstance(job.get("_webhook_num_selected"), int):
+        selected_clip_count = job.get("_webhook_num_selected")
+
+    vi = job.get("video_info") or {}
+    return {
+        "job_id": job.get("id", ""),
+        "outcome": outcome,
+        "status": job.get("status", ""),
+        "source_type": job.get("source_type", "youtube"),
+        "video_url": job.get("video_url", ""),
+        "video_title": vi.get("title", ""),
+        "requested_num_clips": job.get("requested_num_clips", ""),
+        "requested_clip_duration": job.get("requested_clip_duration", ""),
+        "selected_clip_count": selected_clip_count,
+        "rendered_clip_count": len(job.get("clips", [])),
+        "sub_style": job.get("sub_style", ""),
+        "aspect_ratio": job.get("aspect_ratio", ""),
+        "sub_language": job.get("sub_language", ""),
+        "source_lang": job.get("source_lang", job.get("requested_source_lang", "auto")),
+        "speech_model": job.get("speech_model", job.get("requested_speech_model", "")),
+        "watermark": bool(job.get("watermark", False)),
+        "speaker_detect": bool(job.get("speaker_detect", False) or job.get("_speaker_detect", False)),
+        "crop_style": job.get("crop_style", ""),
+        "funny_edit": job.get("funny_edit", ""),
+        "dead_air_skip": bool(job.get("dead_air_skip", False)),
+        "curiosity_loop": bool(job.get("curiosity_loop", False)),
+        "jump_cut": bool(job.get("jump_cut", False)),
+        "emoji_subtitles": bool(job.get("emoji_subtitles", False)),
+        "custom_prompt_used": bool(job.get("requested_custom_prompt", "")),
+        "created_at": created_at,
+        "finished_at": finished_at,
+        "elapsed_seconds": round(max(0.0, finished_at - created_at), 2),
+        "error": job.get("error", ""),
+    }
+
+
+def log_experiment_once(job: dict, outcome: str):
+    """Persist one experiment row per job to JSONL; safe to call multiple times."""
+    if job.get("_experiment_logged"):
+        return
+    row = _build_experiment_row(job, outcome)
+    line = json.dumps(row, ensure_ascii=False)
+    with experiments_lock:
+        try:
+            with open(EXPERIMENT_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            job["_experiment_logged"] = True
+        except Exception as e:
+            print(f"⚠️ Could not save experiment log: {e}")
+
+
+def load_experiment_logs(limit: int = 200) -> list[dict]:
+    """Load experiment rows (newest first) for API and CSV export."""
+    if not EXPERIMENT_LOG_FILE.exists():
+        return []
+
+    rows = []
+    with experiments_lock:
+        try:
+            with open(EXPERIMENT_LOG_FILE, "r", encoding="utf-8") as f:
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        rows.append(json.loads(raw))
+                    except Exception:
+                        continue
+        except Exception:
+            return []
+
+    rows.sort(key=lambda r: float(r.get("finished_at", r.get("created_at", 0)) or 0), reverse=True)
+    if limit and limit > 0:
+        rows = rows[:limit]
+    return rows
 
 
 def cleanup_old_jobs(max_age_seconds=86400):
@@ -2457,6 +2557,147 @@ def format_transcript_for_ai(segments: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _clean_segment_text(text: str) -> str:
+    """Normalize spacing and punctuation for generated transcript segments."""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    return re.sub(r"\s+([,.;:!?])", r"\1", text)
+
+
+def segments_from_word_timestamps(
+    word_timestamps: list[dict],
+    max_words: int = 18,
+    max_duration: float = 8.0,
+    gap_threshold: float = 0.9,
+) -> list[dict]:
+    """Build sentence-like transcript segments from Whisper word timestamps."""
+    if not word_timestamps:
+        return []
+
+    # Keep stable ordering and valid boundaries
+    words = sorted(
+        [w for w in word_timestamps if w.get("end", 0) > w.get("start", 0)],
+        key=lambda w: (float(w.get("start", 0)), float(w.get("end", 0))),
+    )
+    if not words:
+        return []
+
+    segments = []
+    current = []
+
+    def flush_current():
+        if not current:
+            return
+        s = float(current[0]["start"])
+        e = float(current[-1]["end"])
+        if e <= s:
+            current.clear()
+            return
+        text = _clean_segment_text(" ".join(str(w.get("word", "")).strip() for w in current if w.get("word")))
+        if text:
+            segments.append({
+                "start": round(s, 3),
+                "duration": round(e - s, 3),
+                "text": text,
+            })
+        current.clear()
+
+    for w in words:
+        if not current:
+            current.append(w)
+            continue
+
+        prev = current[-1]
+        seg_start = float(current[0]["start"])
+        next_end = float(w["end"])
+        gap = float(w["start"]) - float(prev["end"])
+        seg_duration = next_end - seg_start
+
+        should_split = (
+            gap >= gap_threshold
+            or len(current) >= max_words
+            or seg_duration >= max_duration
+        )
+        if should_split:
+            flush_current()
+        current.append(w)
+
+    flush_current()
+    return segments
+
+
+def get_media_duration_seconds(media_path: str) -> float:
+    """Read media duration using ffprobe."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        media_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        return 0.0
+    try:
+        return max(0.0, float((result.stdout or "0").strip()))
+    except Exception:
+        return 0.0
+
+
+def extract_audio_from_media(media_path: str, output_path: str):
+    """Extract mono AAC audio from any local media file for AI transcription fallback."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", media_path,
+        "-vn",
+        "-ac", "1",
+        "-ar", "16000",
+        "-c:a", "aac",
+        output_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg audio extract error: {result.stderr[-500:] if result.stderr else 'unknown'}")
+
+
+def prepare_local_video_for_pipeline(upload_path: str, pipeline_path: str):
+    """Normalize uploaded local video into pipeline MP4 path (copy/remux/re-encode)."""
+    if not os.path.exists(upload_path):
+        raise FileNotFoundError(f"Uploaded file not found: {upload_path}")
+
+    # Fast path: already mp4
+    if Path(upload_path).suffix.lower() == ".mp4":
+        if os.path.exists(pipeline_path):
+            os.remove(pipeline_path)
+        shutil.move(upload_path, pipeline_path)
+        return
+
+    # Try remux first (faster, no quality loss)
+    remux_cmd = [
+        "ffmpeg", "-y",
+        "-i", upload_path,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        pipeline_path,
+    ]
+    remux = subprocess.run(remux_cmd, capture_output=True, text=True)
+    if remux.returncode == 0 and os.path.exists(pipeline_path) and os.path.getsize(pipeline_path) > 0:
+        return
+
+    # Fallback: re-encode for broad compatibility
+    encode_cmd = [
+        "ffmpeg", "-y",
+        "-i", upload_path,
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "19",
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        pipeline_path,
+    ]
+    encoded = subprocess.run(encode_cmd, capture_output=True, text=True)
+    if encoded.returncode != 0:
+        raise RuntimeError(f"ffmpeg convert error: {encoded.stderr[-500:] if encoded.stderr else 'unknown'}")
+
+
 def download_audio_only(video_url: str, output_dir: str, filename_base: str) -> str:
     """Download only the audio track from a YouTube video (fast, small file).
     Returns the path to the downloaded audio file."""
@@ -4071,76 +4312,152 @@ def apply_funny_edits(input_path: str, output_path: str, duration: float,
         print(f"  ✅ Funny edits applied: {frame_idx} frames processed")
 
 
-def process_job_analyze(job_id: str, video_url: str, num_clips: int, clip_duration: str, custom_prompt: str = ""):
-    """Phase 1: Analyze video and show preview. Waits for user confirmation before clipping."""
+def process_job_analyze(
+    job_id: str,
+    video_url: str,
+    num_clips: int,
+    clip_duration: str,
+    custom_prompt: str = "",
+    source_type: str = "youtube",
+    source_lang: str = "auto",
+    speech_model: str = "whisperx",
+):
+    """Phase 1: Analyze source and show preview. Waits for user confirmation before clipping."""
     job = jobs[job_id]
     try:
-        video_id = extract_video_id(video_url)
-        if not video_id:
-            job["status"] = "error"
-            job["error"] = "Invalid YouTube URL"
-            return
-
-        # Step 1: Get transcript
+        # Job metadata is filled progressively so frontend can show live progress details.
         job["status"] = "analyzing"
-        job["step"] = "Fetching video transcript..."
         segments = None
-        try:
-            segments = get_transcript(video_id)
-            print(f"✅ Got YouTube transcript: {len(segments)} segments")
-        except Exception as e:
-            print(f"⚠️ No YouTube transcript: {e}")
-            if GEMINI_API_KEY:
-                job["step"] = "No transcript found. Downloading audio for AI transcription..."
+        video_title = "Unknown Video"
+        video_duration = 0
+        google_context = ""
+
+        if source_type == "local":
+            # Local mode skips YouTube metadata lookup and works from uploaded media directly.
+            local_video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
+            if not os.path.exists(local_video_path):
+                job["status"] = "error"
+                job["error"] = "Uploaded video file not found on server."
+                return
+
+            raw_name = job.get("source_filename") or f"local_{job_id}.mp4"
+            video_title = Path(raw_name).stem or f"Local Video {job_id}"
+            video_duration = get_media_duration_seconds(local_video_path)
+            forced_lang = source_lang if source_lang and source_lang != "auto" else None
+            speech_model = speech_model if speech_model in ("whisperx", "faster_whisper") else "faster_whisper"
+
+            # For local files, prioritize Whisper-based transcript generation for quality.
+            job["step"] = "Transcribing uploaded video with Whisper..."
+            word_timestamps = get_word_timestamps(local_video_path, language=forced_lang, speech_model=speech_model)
+            if word_timestamps:
+                segments = segments_from_word_timestamps(word_timestamps)
+                job["_word_timestamps"] = word_timestamps
+                print(f"✅ Local Whisper transcript: {len(segments)} segments from {len(word_timestamps)} words")
+
+            if not segments:
+                print("⚠️ Whisper transcript for local upload failed, trying Gemini transcription fallback")
+                if not GEMINI_API_KEY:
+                    job["status"] = "error"
+                    job["error"] = "Failed to transcribe local video with Whisper and GEMINI_API_KEY is not configured for fallback."
+                    return
+
+                audio_path = str(DOWNLOADS_DIR / f"{job_id}_audio.m4a")
                 try:
-                    audio_path = download_audio_only(video_url, str(DOWNLOADS_DIR), f"{job_id}_audio")
-                    job["step"] = "Transcribing audio with AI (this may take a minute)..."
+                    job["step"] = "Whisper fallback failed. Extracting audio for Gemini transcription..."
+                    extract_audio_from_media(local_video_path, audio_path)
+                    job["step"] = "Transcribing uploaded audio with Gemini AI..."
                     segments = transcribe_with_gemini(audio_path)
+                finally:
                     try:
-                        os.remove(audio_path)
+                        if os.path.exists(audio_path):
+                            os.remove(audio_path)
                     except Exception:
                         pass
-                except Exception as e2:
-                    job["status"] = "error"
-                    job["error"] = f"Video has no subtitles and AI transcription failed: {str(e2)}"
-                    return
-            else:
+
+            if not segments:
                 job["status"] = "error"
-                job["error"] = "Video has no subtitles/transcript. Set GEMINI_API_KEY to enable AI transcription."
+                job["error"] = "Could not transcribe local video from any source."
                 return
+
+            job["video_info"] = {
+                "title": video_title,
+                "duration": video_duration,
+                "thumbnail": "",
+                "video_id": None,
+                "uploader": "Local Upload",
+                "channel": "Local Upload",
+            }
+        else:
+            # YouTube mode first tries transcript API, then falls back to AI transcription.
+            video_id = extract_video_id(video_url)
+            if not video_id:
+                job["status"] = "error"
+                job["error"] = "Invalid YouTube URL"
+                return
+
+            # Step 1: Get transcript
+            job["step"] = "Fetching video transcript..."
+            try:
+                segments = get_transcript(video_id)
+                print(f"✅ Got YouTube transcript: {len(segments)} segments")
+            except Exception as e:
+                print(f"⚠️ No YouTube transcript: {e}")
+                if GEMINI_API_KEY:
+                    job["step"] = "No transcript found. Downloading audio for AI transcription..."
+                    try:
+                        audio_path = download_audio_only(video_url, str(DOWNLOADS_DIR), f"{job_id}_audio")
+                        job["step"] = "Transcribing audio with AI (this may take a minute)..."
+                        segments = transcribe_with_gemini(audio_path)
+                        try:
+                            os.remove(audio_path)
+                        except Exception:
+                            pass
+                    except Exception as e2:
+                        job["status"] = "error"
+                        job["error"] = f"Video has no subtitles and AI transcription failed: {str(e2)}"
+                        return
+                else:
+                    job["status"] = "error"
+                    job["error"] = "Video has no subtitles/transcript. Set GEMINI_API_KEY to enable AI transcription."
+                    return
+
+            if not segments:
+                job["status"] = "error"
+                job["error"] = "Could not get transcript from any source."
+                return
+
+            # Step 2: Get video info
+            job["step"] = "Getting video information..."
+            _rate_limit_wait()
+            with yt_dlp.YoutubeDL(_apply_rate_limit_opts({"quiet": True})) as ydl:
+                info = ydl.extract_info(video_url, download=False)
+                video_title = info.get("title", "Unknown Video")
+                video_duration = info.get("duration", 0)
+                video_thumbnail = info.get("thumbnail", "")
+
+            job["video_info"] = {
+                "title": video_title,
+                "duration": video_duration,
+                "thumbnail": video_thumbnail,
+                "video_id": video_id,
+                "uploader": info.get("uploader", info.get("channel", "")),
+                "channel": info.get("channel", info.get("uploader", "")),
+            }
+
+            # Step 3: Google Grounding — research the video & channel for extra context
+            job["step"] = "Researching video & channel on Google..."
+            channel_name = job["video_info"].get("channel", "") or job["video_info"].get("uploader", "")
+            google_context = get_video_context_from_google(video_title, channel_name, video_id)
+            if google_context:
+                job["video_info"]["google_context"] = google_context
 
         if not segments:
             job["status"] = "error"
-            job["error"] = "Could not get transcript from any source."
+            job["error"] = "Transcript extraction produced no segments."
             return
 
-        job["_segments"] = segments  # store for phase 2
+        job["_segments"] = segments
         transcript_text = format_transcript_for_ai(segments)
-
-        # Step 2: Get video info
-        job["step"] = "Getting video information..."
-        _rate_limit_wait()
-        with yt_dlp.YoutubeDL(_apply_rate_limit_opts({"quiet": True})) as ydl:
-            info = ydl.extract_info(video_url, download=False)
-            video_title = info.get("title", "Unknown Video")
-            video_duration = info.get("duration", 0)
-            video_thumbnail = info.get("thumbnail", "")
-
-        job["video_info"] = {
-            "title": video_title,
-            "duration": video_duration,
-            "thumbnail": video_thumbnail,
-            "video_id": video_id,
-            "uploader": info.get("uploader", info.get("channel", "")),
-            "channel": info.get("channel", info.get("uploader", "")),
-        }
-
-        # Step 3: Google Grounding — research the video & channel for extra context
-        job["step"] = "Researching video & channel on Google..."
-        channel_name = job["video_info"].get("channel", "") or job["video_info"].get("uploader", "")
-        google_context = get_video_context_from_google(video_title, channel_name, video_id)
-        if google_context:
-            job["video_info"]["google_context"] = google_context
 
         # Step 4: AI Analysis
         job["step"] = "AI is analyzing the best moments..."
@@ -4149,7 +4466,14 @@ def process_job_analyze(job_id: str, video_url: str, num_clips: int, clip_durati
             job["error"] = "Gemini API key not configured."
             return
 
-        clip_suggestions = analyze_with_ai(transcript_text, video_title, num_clips, clip_duration, custom_prompt, google_context=google_context)
+        clip_suggestions = analyze_with_ai(
+            transcript_text,
+            video_title,
+            num_clips,
+            clip_duration,
+            custom_prompt,
+            google_context=google_context,
+        )
 
         # Add unique IDs to each suggestion for selection
         for i, clip in enumerate(clip_suggestions):
@@ -4165,6 +4489,9 @@ def process_job_analyze(job_id: str, video_url: str, num_clips: int, clip_durati
         job["error"] = str(e)
         import traceback
         traceback.print_exc()
+    finally:
+        if job.get("status") == "error":
+            log_experiment_once(job, "failed_in_analyze")
 
 
 def process_job_clip(job_id: str, selected_ids: list, sub_style: str = "bold",
@@ -4173,10 +4500,13 @@ def process_job_clip(job_id: str, selected_ids: list, sub_style: str = "bold",
                      sub_color: str = "", credits_enabled: bool = True, dead_air_skip: bool = False,
                      curiosity_loop: bool = False, jump_cut: bool = False, emoji_subs: bool = False,
                      source_lang: str = "auto", speech_model: str = "whisperx"):
-    """Phase 2: Download video and cut only the selected clips."""
+    """Phase 2: Prepare source video and cut only the selected clips."""
     job = jobs[job_id]
     try:
+        # This phase prepares all expensive assets (video, timestamps, subtitle draft),
+        # but intentionally stops before final render so user can review subtitle preview.
         video_url = job["video_url"]
+        source_type = job.get("source_type", "youtube")
         segments = job.get("_segments", [])
         video_duration = job["video_info"]["duration"] or 0
         all_suggestions = job["clip_suggestions"]
@@ -4258,37 +4588,48 @@ def process_job_clip(job_id: str, selected_ids: list, sub_style: str = "bold",
                 print(f"⚠️ Speaker detection failed: {e}")
         job["_speaker_detect"] = speaker_detect
 
-        # Step 4: Download video
+        # Step 4: Prepare source video
         job["status"] = "downloading"
-        job["step"] = f"Downloading video for {total_clips} clip(s)..."
         job["progress"] = {"current": 0, "total": total_clips, "percent": 0}
-        job["download_progress"] = {"percent": 0, "speed": "", "eta": "", "size": ""}
         video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
-        download_video(video_url, video_path, job=job)
+
+        if source_type == "local":
+            if not os.path.exists(video_path):
+                job["status"] = "error"
+                job["error"] = "Uploaded source video is missing. Please upload again."
+                return
+            job["step"] = f"Using uploaded video for {total_clips} clip(s)..."
+            job["download_progress"] = {"percent": 100, "speed": "", "eta": "", "size": ""}
+        else:
+            job["step"] = f"Downloading video for {total_clips} clip(s)..."
+            job["download_progress"] = {"percent": 0, "speed": "", "eta": "", "size": ""}
+            download_video(video_url, video_path, job=job)
 
         # Step 4.3: Fetch word-level timestamps for precise subtitle timing (Whisper)
-        word_timestamps = None
+        word_timestamps = job.get("_word_timestamps")
         if sub_style != "none":
-            job["step"] = "Using Whisper AI for precise subtitle timing..."
-            # Force Whisper language when user selected a specific language
-            # This prevents misdetection (e.g. English detected as Japanese)
-            # Determine Whisper source language:
-            # Priority: source_lang dropdown > sub_language (if not 'original') > env WHISPER_LANGUAGE > auto
-            if source_lang and source_lang != "auto":
-                whisper_lang = source_lang
-            elif sub_language != "original":
-                whisper_lang = sub_language
-            else:
-                whisper_lang = None  # will fall back to env or auto-detect
-            word_timestamps = get_word_timestamps(video_path, language=whisper_lang, speech_model=speech_model)
             if word_timestamps:
-                print(f"🎯 Whisper: {len(word_timestamps)} words, "
-                      f"first='{word_timestamps[0]['word']}' @ {word_timestamps[0]['start']:.2f}s, "
-                      f"last='{word_timestamps[-1]['word']}' @ {word_timestamps[-1]['end']:.2f}s")
+                print(f"♻️ Reusing cached Whisper timestamps: {len(word_timestamps)} words")
             else:
-                print("⚠️ Whisper returned no word timestamps, will use segment-level fallback")
+                job["step"] = "Using Whisper AI for precise subtitle timing..."
+                # Force Whisper language when user selected a specific language
+                # This prevents misdetection (e.g. English detected as Japanese)
+                # Priority: source_lang dropdown > sub_language (if not 'original') > env WHISPER_LANGUAGE > auto
+                if source_lang and source_lang != "auto":
+                    whisper_lang = source_lang
+                elif sub_language != "original":
+                    whisper_lang = sub_language
+                else:
+                    whisper_lang = None  # fall back to env or auto-detect
+                word_timestamps = get_word_timestamps(video_path, language=whisper_lang, speech_model=speech_model)
+                if word_timestamps:
+                    print(f"🎯 Whisper: {len(word_timestamps)} words, "
+                          f"first='{word_timestamps[0]['word']}' @ {word_timestamps[0]['start']:.2f}s, "
+                          f"last='{word_timestamps[-1]['word']}' @ {word_timestamps[-1]['end']:.2f}s")
+                else:
+                    print("⚠️ Whisper returned no word timestamps, will use segment-level fallback")
 
-            job["_word_timestamps"] = word_timestamps  # store for retrim
+                job["_word_timestamps"] = word_timestamps  # store for retrim
 
         # Step 4.5: Detect face position for smart crop
         face_position = None
@@ -4322,12 +4663,16 @@ def process_job_clip(job_id: str, selected_ids: list, sub_style: str = "bold",
         job["error"] = str(e)
         import traceback
         traceback.print_exc()
+    finally:
+        if job.get("status") == "error":
+            log_experiment_once(job, "failed_in_prepare")
 
 
 def _cut_and_finalize_clips(job_id: str):
     """Phase 2 (render): Cut clips with ffmpeg using user-finalized subtitles."""
     job = jobs[job_id]
     try:
+        # Final rendering always reads user-edited chunks when available.
         selected_clips = job.get("_selected_clips", [])
         if not selected_clips:
             job["status"] = "error"
@@ -4335,6 +4680,7 @@ def _cut_and_finalize_clips(job_id: str):
             return
 
         video_url = job["video_url"]
+        source_type = job.get("source_type", "youtube")
         video_duration = job["video_info"]["duration"] or 0
         video_title = job["video_info"].get("title", "Unknown")
         segments = job.get("_translated_segments", job.get("_segments", []))
@@ -4366,6 +4712,10 @@ def _cut_and_finalize_clips(job_id: str):
 
         video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
         if not os.path.exists(video_path):
+            if source_type == "local":
+                job["status"] = "error"
+                job["error"] = "Local source video is missing before final render. Please start a new job."
+                return
             job["step"] = "Re-downloading video..."
             job["download_progress"] = {"percent": 0, "speed": "", "eta": "", "size": ""}
             download_video(video_url, video_path, job=job)
@@ -4533,6 +4883,7 @@ def _cut_and_finalize_clips(job_id: str):
 
         save_to_history(job)
         _save_job_to_disk(job)
+        log_experiment_once(job, "completed")
 
         try:
             send_webhook_notification(job)
@@ -4544,23 +4895,59 @@ def _cut_and_finalize_clips(job_id: str):
         job["error"] = str(e)
         import traceback
         traceback.print_exc()
+    finally:
+        if job.get("status") == "error":
+            log_experiment_once(job, "failed_in_render")
 
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
 
 @app.route("/")
 def index():
+    """Serve SPA entrypoint from frontend static folder."""
     return send_from_directory(app.static_folder, "index.html")
 
 
+def _build_job_record(job_id: str, video_url: str, source_type: str = "youtube", source_filename: str = "") -> dict:
+    """Create normalized in-memory job state consumed by polling endpoint."""
+    record = {
+        "id": job_id,
+        "status": "queued",
+        "step": "Starting...",
+        "video_url": video_url,
+        "video_info": None,
+        "clip_suggestions": [],
+        "clips": [],
+        "error": None,
+        "progress": {"current": 0, "total": 0, "percent": 0},
+        "created_at": time.time(),
+        "source_type": source_type,
+        "_experiment_logged": False,
+    }
+    if source_filename:
+        record["source_filename"] = source_filename
+    return record
+
+
+# Job lifecycle API: create -> preview -> confirm -> subtitle_preview -> render.
 @app.route("/api/clip", methods=["POST"])
 def create_clip_job():
-    """Phase 1: Start analysis. Returns job_id. Status goes to 'preview' when done."""
-    data = request.json
+    """Create a YouTube-based job and start phase-1 analysis in a background thread.
+
+    Request body: url, num_clips, clip_duration, optional AI/language settings.
+    Response: {job_id} for frontend polling via /api/job/<job_id>.
+    """
+    data = request.json or {}
     video_url = data.get("url", "").strip()
-    num_clips = int(data.get("num_clips", 5))
+    try:
+        num_clips = int(data.get("num_clips", 5))
+    except ValueError:
+        return jsonify({"error": "Invalid num_clips value"}), 400
+    num_clips = max(1, min(num_clips, 20))
     clip_duration = data.get("clip_duration", "30-90")
     custom_prompt = data.get("custom_prompt", "").strip()
+    source_lang = data.get("source_lang", "auto")
+    speech_model = data.get("speech_model", "whisperx")
 
     if not video_url:
         return jsonify({"error": "Please provide a YouTube URL"}), 400
@@ -4572,21 +4959,108 @@ def create_clip_job():
     cleanup_old_jobs()
 
     job_id = str(uuid.uuid4())[:8]
+    # Register queued job first so frontend can poll status immediately.
     with jobs_lock:
-        jobs[job_id] = {
-            "id": job_id,
-            "status": "queued",
-            "step": "Starting...",
-            "video_url": video_url,
-            "video_info": None,
-            "clip_suggestions": [],
-            "clips": [],
-            "error": None,
-            "progress": {"current": 0, "total": 0, "percent": 0},
-            "created_at": time.time(),
-        }
+        jobs[job_id] = _build_job_record(job_id, video_url, source_type="youtube")
+        jobs[job_id]["requested_num_clips"] = num_clips
+        jobs[job_id]["requested_clip_duration"] = clip_duration
+        jobs[job_id]["requested_source_lang"] = source_lang
+        jobs[job_id]["requested_speech_model"] = speech_model
+        jobs[job_id]["requested_custom_prompt"] = custom_prompt
 
-    thread = threading.Thread(target=process_job_analyze, args=(job_id, video_url, num_clips, clip_duration, custom_prompt))
+    thread = threading.Thread(
+        target=process_job_analyze,
+        args=(job_id, video_url, num_clips, clip_duration, custom_prompt, "youtube", source_lang, speech_model),
+    )
+    thread.daemon = True
+    thread.start()
+
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/api/clip/upload", methods=["POST"])
+def create_local_clip_job():
+    """Create a local-file job from multipart upload and start phase-1 analysis.
+
+    This endpoint validates extension/size, normalizes media into pipeline MP4,
+    then returns a pollable job_id just like the YouTube flow.
+    """
+    if "file" not in request.files:
+        return jsonify({"error": "No video file uploaded"}), 400
+
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "No file selected"}), 400
+
+    safe_name = secure_filename(file.filename)
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_LOCAL_VIDEO_EXTS:
+        allowed = ", ".join(sorted(ALLOWED_LOCAL_VIDEO_EXTS))
+        return jsonify({"error": f"Unsupported format. Allowed: {allowed}"}), 400
+
+    # Manual size guard for environments where MAX_CONTENT_LENGTH may not trigger early.
+    file.seek(0, 2)
+    size = file.tell()
+    file.seek(0)
+    if size > MAX_LOCAL_VIDEO_BYTES:
+        return jsonify({"error": "File too large. Maximum upload size is 2 GB."}), 400
+
+    # Multipart form values arrive as strings.
+    try:
+        num_clips = int(request.form.get("num_clips", 5))
+    except ValueError:
+        return jsonify({"error": "Invalid num_clips value"}), 400
+    num_clips = max(1, min(num_clips, 20))
+    clip_duration = request.form.get("clip_duration", "30-90")
+    custom_prompt = request.form.get("custom_prompt", "").strip()
+    source_lang = request.form.get("source_lang", "auto")
+    speech_model = request.form.get("speech_model", "faster_whisper")
+
+    cleanup_old_jobs()
+    job_id = str(uuid.uuid4())[:8]
+
+    uploaded_tmp_path = str(DOWNLOADS_DIR / f"{job_id}_upload{ext}")
+    pipeline_video_path = str(DOWNLOADS_DIR / f"{job_id}.mp4")
+
+    try:
+        file.save(uploaded_tmp_path)
+        prepare_local_video_for_pipeline(uploaded_tmp_path, pipeline_video_path)
+    except Exception as e:
+        try:
+            if os.path.exists(uploaded_tmp_path):
+                os.remove(uploaded_tmp_path)
+        except Exception:
+            pass
+        try:
+            if os.path.exists(pipeline_video_path):
+                os.remove(pipeline_video_path)
+        except Exception:
+            pass
+        return jsonify({"error": f"Failed to prepare uploaded video: {str(e)}"}), 400
+    finally:
+        try:
+            if os.path.exists(uploaded_tmp_path):
+                os.remove(uploaded_tmp_path)
+        except Exception:
+            pass
+
+    with jobs_lock:
+        jobs[job_id] = _build_job_record(
+            job_id,
+            video_url=f"local://{safe_name}",
+            source_type="local",
+            source_filename=safe_name,
+        )
+        jobs[job_id]["requested_num_clips"] = num_clips
+        jobs[job_id]["requested_clip_duration"] = clip_duration
+        jobs[job_id]["requested_source_lang"] = source_lang
+        jobs[job_id]["requested_speech_model"] = speech_model
+        jobs[job_id]["requested_custom_prompt"] = custom_prompt
+
+    thread = threading.Thread(
+        target=process_job_analyze,
+        args=(job_id, "", num_clips, clip_duration, custom_prompt, "local", source_lang, speech_model),
+    )
     thread.daemon = True
     thread.start()
 
@@ -4595,7 +5069,11 @@ def create_clip_job():
 
 @app.route("/api/job/<job_id>/confirm", methods=["POST"])
 def confirm_clips(job_id):
-    """Phase 2: User confirms which clips to process."""
+    """Accept selected clip ids + render settings, then start phase-2 preparation.
+
+    Valid only when job status is 'preview'. Status is moved to 'downloading'
+    before worker thread starts so UI cannot race back into preview state.
+    """
     job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
@@ -4642,6 +5120,7 @@ def confirm_clips(job_id):
     job["sub_language"] = sub_language
     job["source_lang"] = source_lang
     job["speech_model"] = speech_model
+    job["selected_ids_count"] = len(selected_ids) if selected_ids else 0
     job["watermark"] = use_watermark
     job["crop_style"] = crop_style
     job["speaker_detect"] = speaker_detect
@@ -4679,7 +5158,11 @@ def confirm_clips(job_id):
 
 @app.route("/api/job/<job_id>/subtitle_preview")
 def get_subtitle_preview(job_id):
-    """Return subtitle chunks for ALL selected clips (for pre-render preview editing)."""
+    """Build editable subtitle chunks for all selected clips before final render.
+
+    Output includes per-clip chunks, speaker list, and color map so frontend can
+    show full subtitle-review UI in one request.
+    """
     job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
@@ -4848,7 +5331,11 @@ def get_subtitle_preview(job_id):
 
 @app.route("/api/job/<job_id>/render", methods=["POST"])
 def render_clips(job_id):
-    """Start final rendering with user-reviewed subtitles and style settings."""
+    """Start final render using subtitle chunks edited in subtitle preview.
+
+    Accepts style overrides + edited chunks, stores them in job state, and
+    launches clip rendering in background.
+    """
     job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
@@ -4894,7 +5381,11 @@ def render_clips(job_id):
 
 @app.route("/api/job/<job_id>/trim", methods=["POST"])
 def trim_clip(job_id):
-    """Re-cut a single clip with adjusted start/end (±5s trimming)."""
+    """Re-render one completed clip with adjusted start/end boundaries.
+
+    Used by result-page quick trim controls; preserves current job style/crop
+    settings and refreshes thumbnail after re-cut.
+    """
     job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
@@ -4980,8 +5471,11 @@ def trim_clip(job_id):
 
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/subtitles")
 def get_clip_subtitles(job_id, clip_index):
-    """Return subtitle chunks for a clip so the user can edit them in the UI.
-    Generates fresh subtitles from stored segments/word_timestamps."""
+    """Return editable subtitle chunks for one completed clip.
+
+    Chunks are regenerated from saved transcript + word timings so editor always
+    opens from canonical data (not stale UI cache).
+    """
     job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
@@ -5003,8 +5497,8 @@ def get_clip_subtitles(job_id, clip_index):
     if sub_style == "none" or not segments:
         return jsonify({"error": "No subtitles available for this clip"}), 400
 
-    # Build subtitle chunks using the same logic as generate_subtitle_file
-    # but return them as JSON for editing instead of writing an ASS file
+    # Build subtitle chunks using the same chunking logic as ASS generation,
+    # but return JSON payload so frontend can edit timings/text interactively.
     clip_dur = end - start
     _model_name = os.getenv("WHISPER_MODEL", "medium")
     SUB_DELAY = 0.0 if _model_name.startswith("large") else 0.08
@@ -5105,7 +5599,7 @@ def get_clip_subtitles(job_id, clip_index):
                     })
                 i += chunk_size
 
-    # Segment-level fallback
+    # Segment-level fallback when word timings are unavailable.
     if not chunks:
         for seg in clip_segments:
             words = seg["text"].split()
@@ -5167,8 +5661,11 @@ def get_clip_subtitles(job_id, clip_index):
 
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/subtitles", methods=["POST"])
 def save_clip_subtitles(job_id, clip_index):
-    """Save user-edited subtitles and re-render the clip with updated subs.
-    Body: { chunks: [{start, end, text, speaker?}, ...], speaker_colors?: {"Speaker 1": "#00ffff", ...} }"""
+    """Persist user-edited subtitle chunks and re-render the selected clip.
+
+    Request body: chunks + optional speaker_colors map.
+    Response: updated clip metadata for frontend preview refresh.
+    """
     job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
@@ -5205,7 +5702,7 @@ def save_clip_subtitles(job_id, clip_index):
     if sub_style == "none":
         return jsonify({"error": "Subtitles are disabled for this job"}), 400
 
-    # Build ASS file from edited chunks
+    # Build ASS subtitle script from editor chunks for this clip range only.
     ar_cfg = ASPECT_CONFIGS.get(aspect_ratio, ASPECT_CONFIGS["9:16"])
 
     def secs_to_ass(s):
@@ -5246,7 +5743,7 @@ def save_clip_subtitles(job_id, clip_index):
         parts[21] = str(ar_cfg["margin_v"])
         style_line = ",".join(parts)
 
-    # Detect unique speakers and build per-speaker styles
+    # Build per-speaker styles when diarization/custom colors are active.
     unique_speakers = sorted(set(chunk.get("speaker", "Speaker 1") for chunk in edited_chunks if chunk.get("text", "").strip()))
     has_multi_speakers = len(unique_speakers) > 1 or custom_speaker_colors
 
@@ -5387,6 +5884,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 @app.route("/api/job/<job_id>")
 def get_job_status(job_id):
+    """Return sanitized job state for frontend polling.
+
+    Internal/private keys (prefixed with '_') are filtered out before response.
+    """
     job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found", "status": "error"}), 404
@@ -5397,7 +5898,7 @@ def get_job_status(job_id):
 
 @app.route("/api/job/<job_id>/source_video")
 def serve_source_video(job_id):
-    """Serve the downloaded source video for in-browser preview (e.g. subtitle preview)."""
+    """Stream the temporary source video used by subtitle preview UI."""
     video_file = DOWNLOADS_DIR / f"{job_id}.mp4"
     if not video_file.exists():
         return jsonify({"error": "Source video not found"}), 404
@@ -5406,19 +5907,21 @@ def serve_source_video(job_id):
 
 @app.route("/api/clip/<job_id>/<filename>")
 def download_clip(job_id, filename):
+    """Download one rendered clip as an attachment file."""
     clip_dir = CLIPS_DIR / job_id
     return send_from_directory(str(clip_dir), filename, as_attachment=True)
 
 
 @app.route("/api/clip/<job_id>/<filename>/preview")
 def preview_clip(job_id, filename):
+    """Stream one rendered clip for inline browser playback."""
     clip_dir = CLIPS_DIR / job_id
     return send_from_directory(str(clip_dir), filename)
 
 
 @app.route("/api/download-all/<job_id>")
 def download_all_clips(job_id):
-    """Download all clips as a zip file."""
+    """Bundle all rendered clips into an in-memory ZIP download."""
     import zipfile
     import io
 
@@ -5447,13 +5950,13 @@ def download_all_clips(job_id):
 
 @app.route("/api/history")
 def get_history():
-    """Return job history."""
+    """Return persisted list of completed jobs for history sidebar."""
     return jsonify(load_job_history())
 
 
 @app.route("/api/history", methods=["DELETE"])
 def clear_history():
-    """Clear all history."""
+    """Delete history file and return success status."""
     try:
         if HISTORY_FILE.exists():
             HISTORY_FILE.unlink()
@@ -5462,9 +5965,47 @@ def clear_history():
     return jsonify({"status": "ok"})
 
 
+@app.route("/api/experiments")
+def get_experiments():
+    """Return recent experiment rows (newest first) for analysis dashboards."""
+    try:
+        limit = int(request.args.get("limit", 200))
+    except ValueError:
+        limit = 200
+    limit = max(1, min(limit, 2000))
+    return jsonify(load_experiment_logs(limit=limit))
+
+
+@app.route("/api/experiments/export.csv")
+def export_experiments_csv():
+    """Export experiment rows to CSV for thesis tables and appendix artifacts."""
+    rows = load_experiment_logs(limit=10000)
+    fieldnames = [
+        "job_id", "outcome", "status", "source_type", "video_url", "video_title",
+        "requested_num_clips", "requested_clip_duration", "selected_clip_count", "rendered_clip_count",
+        "sub_style", "aspect_ratio", "sub_language", "source_lang", "speech_model",
+        "watermark", "speaker_detect", "crop_style", "funny_edit", "dead_air_skip",
+        "curiosity_loop", "jump_cut", "emoji_subtitles", "custom_prompt_used",
+        "created_at", "finished_at", "elapsed_seconds", "error",
+    ]
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+    csv_text = "\ufeff" + buf.getvalue()
+    return Response(
+        csv_text,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=experiment_runs.csv"},
+    )
+
+
 @app.route("/api/subtitle-styles")
 def get_subtitle_styles():
-    """Return available subtitle styles."""
+    """Return subtitle style presets (id + display name)."""
     styles = []
     for key, val in SUBTITLE_STYLES.items():
         styles.append({"id": key, "name": val["name"]})
@@ -5473,13 +6014,13 @@ def get_subtitle_styles():
 
 @app.route("/api/subtitle-languages")
 def get_subtitle_languages():
-    """Return available subtitle languages."""
+    """Return supported subtitle translation target languages."""
     return jsonify(SUBTITLE_LANGUAGES)
 
 
 @app.route("/api/watermark", methods=["POST"])
 def upload_watermark():
-    """Upload a watermark/logo image."""
+    """Upload and activate one watermark image used during clip rendering."""
     if "file" not in request.files:
         return jsonify({"error": "No file uploaded"}), 400
     file = request.files["file"]
@@ -5504,7 +6045,7 @@ def upload_watermark():
 
 @app.route("/api/watermark", methods=["DELETE"])
 def remove_watermark():
-    """Remove the uploaded watermark."""
+    """Remove current watermark asset from disk."""
     for old in WATERMARK_DIR.glob("watermark.*"):
         old.unlink()
     return jsonify({"status": "ok"})
@@ -5512,7 +6053,7 @@ def remove_watermark():
 
 @app.route("/api/watermark")
 def check_watermark():
-    """Check if a watermark is uploaded."""
+    """Return whether watermark exists and provide active filename if present."""
     wm = get_active_watermark()
     if wm:
         return jsonify({"has_watermark": True, "filename": Path(wm).name})
@@ -5521,7 +6062,7 @@ def check_watermark():
 
 @app.route("/api/watermark/preview")
 def preview_watermark():
-    """Preview the uploaded watermark image."""
+    """Serve active watermark file so frontend can preview it."""
     wm = get_active_watermark()
     if not wm:
         return jsonify({"error": "No watermark"}), 404
@@ -5530,7 +6071,7 @@ def preview_watermark():
 
 @app.route("/api/clip/<job_id>/<filename>/thumbnail")
 def get_thumbnail(job_id, filename):
-    """Serve the auto-generated thumbnail for a clip."""
+    """Serve thumbnail for a clip using layered fallback lookup strategy."""
     clip_dir = CLIPS_DIR / job_id
 
     # First, try to find the thumbnail via the job's clip data (clip_N_thumb.jpg)
@@ -5563,7 +6104,7 @@ def get_thumbnail(job_id, filename):
 
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/thumbnails")
 def get_thumbnail_variants(job_id, clip_index):
-    """Get thumbnail variants for a clip."""
+    """Return selected thumbnail + generated variants for one clip."""
     job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
@@ -5585,7 +6126,7 @@ def get_thumbnail_variants(job_id, clip_index):
 
 @app.route("/api/job/<job_id>/clip/<int:clip_index>/select-thumbnail", methods=["POST"])
 def select_thumbnail_route(job_id, clip_index):
-    """Select a thumbnail variant for a clip."""
+    """Persist chosen thumbnail filename into clip metadata."""
     job = _get_job(job_id)
     if not job or job["status"] != "complete":
         return jsonify({"error": "Job not ready"}), 404
@@ -5609,7 +6150,7 @@ def select_thumbnail_route(job_id, clip_index):
 
 @app.route("/api/clip/<job_id>/thumb/<filename>")
 def serve_thumbnail_variant(job_id, filename):
-    """Serve a thumbnail variant file."""
+    """Serve specific thumbnail variant image file from clip directory."""
     clip_dir = CLIPS_DIR / job_id
     if not (clip_dir / filename).exists():
         return jsonify({"error": "Not found"}), 404
@@ -5618,7 +6159,7 @@ def serve_thumbnail_variant(job_id, filename):
 
 @app.route("/api/trending")
 def get_trending():
-    """Return trending YouTube videos for clip inspiration."""
+    """Return trending YouTube videos by region for inspiration panel."""
     region = request.args.get("region", "ID")
     count = int(request.args.get("count", 15))
     try:
@@ -5630,7 +6171,7 @@ def get_trending():
 
 @app.route("/api/clip/<job_id>/<filename>/seo")
 def serve_seo_file(job_id, filename):
-    """Serve SEO .txt file for a clip."""
+    """Serve generated SEO helper text file for one clip."""
     clip_dir = CLIPS_DIR / job_id
     seo_file = clip_dir / filename
     if not seo_file.exists():
@@ -5640,13 +6181,13 @@ def serve_seo_file(job_id, filename):
 
 @app.route("/api/branding", methods=["GET"])
 def get_branding():
-    """Get channel branding settings."""
+    """Load saved branding defaults used by frontend settings panel."""
     return jsonify(load_branding())
 
 
 @app.route("/api/branding", methods=["POST"])
 def update_branding():
-    """Save channel branding settings."""
+    """Persist branding config with allowlisted keys only."""
     data = request.json or {}
     current = load_branding()
     # Only update allowed keys
@@ -5660,13 +6201,13 @@ def update_branding():
 # ─── #105 Webhook API ─────────────────────────────────────────────────────────
 @app.route("/api/webhooks", methods=["GET"])
 def get_webhooks():
-    """Get webhook configuration."""
+    """Load webhook delivery configuration for frontend editor."""
     return jsonify(load_webhook_config())
 
 
 @app.route("/api/webhooks", methods=["POST"])
 def update_webhooks():
-    """Save webhook configuration."""
+    """Persist webhook configuration with allowlisted keys only."""
     data = request.json or {}
     current = load_webhook_config()
     for key in DEFAULT_WEBHOOK_CONFIG:
@@ -5678,7 +6219,7 @@ def update_webhooks():
 
 @app.route("/api/webhooks/test", methods=["POST"])
 def test_webhook():
-    """Send a test webhook notification."""
+    """Send synthetic completion payload to configured webhooks."""
     fake_job = {
         "id": "test-webhook",
         "video_info": {"title": "Test Video — Webhook Check"},
@@ -5695,7 +6236,7 @@ def test_webhook():
 # ─── #92 Smart Recap API ─────────────────────────────────────────────────────
 @app.route("/api/job/<job_id>/recap", methods=["POST"])
 def generate_recap(job_id):
-    """Generate a smart recap for a completed job."""
+    """Generate AI recap object from saved transcript of a job."""
     job = _get_job(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
@@ -5736,7 +6277,7 @@ def generate_recap(job_id):
 # ─── #102 Niche Gap API ──────────────────────────────────────────────────────
 @app.route("/api/niche-gaps", methods=["POST"])
 def get_niche_gaps():
-    """Find content gaps in a niche."""
+    """Run niche gap analysis prompt and return structured opportunities."""
     data = request.json or {}
     niche = data.get("niche", "").strip()
     if not niche:
@@ -5756,7 +6297,7 @@ def get_niche_gaps():
 # ─── #103 Viral Pattern API ──────────────────────────────────────────────────
 @app.route("/api/viral-patterns", methods=["POST"])
 def get_viral_patterns():
-    """Analyze viral patterns from trending videos."""
+    """Fetch trending seed set and return AI-derived viral pattern analysis."""
     data = request.json or {}
     region = data.get("region", "ID")
     count = int(data.get("count", 15))
@@ -5776,6 +6317,7 @@ def get_viral_patterns():
 
 
 if __name__ == "__main__":
+    # Restore completed jobs from disk so history/polling survives server restart.
     _backfill_existing_jobs()
     print("🎬 AI Clipper running at http://localhost:5000")
     app.run(debug=True, port=5000)

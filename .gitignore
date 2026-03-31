@@ -11,3 +11,4 @@ backend/jobs_history.json
 *.mp4
 *.zip
 *.part
+.roo/

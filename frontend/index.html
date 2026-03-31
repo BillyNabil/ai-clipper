@@ -3,58 +3,73 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="AI-powered video clipper — paste a YouTube link, find the best moments, download viral clips with subtitles." />
-    <meta name="theme-color" content="#0e0e10" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="AI-powered video clipper - paste a YouTube link or upload a local file, find the best moments, and export subbed clips." />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>" />
-    <title>Clipper — AI Video Clipper</title>
+    <title>Clipper - Workspace</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="style.css" />
+    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500&family=Manrope:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="style.css?v=20260331d" />
 </head>
 <body>
-    <div class="bg-scene">
-        <div class="bg-glow"></div>
-        <div class="bg-grid"></div>
-    </div>
-    <header>
-        <a href="/" class="brand">
-            <svg class="brand-mark" viewBox="0 0 28 28" fill="none">
-                <rect x="3" y="7" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.8"/>
-                <path d="M19 11l6-4v14l-6-4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-                <line x1="7" y1="14" x2="15" y2="14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-            </svg>
-            <span>clipper</span>
-        </a>
-        <nav>
-            <button class="nav-btn" onclick="toggleTrending()" id="trendingToggle">Trending</button>
-            <button class="nav-btn" onclick="toggleViralPatterns()" id="viralToggle">Viral Patterns</button>
-            <button class="nav-btn" onclick="toggleNicheGap()" id="nicheToggle">Niche Gap</button>
-            <button class="nav-btn" onclick="toggleWebhooks()" id="webhookToggle">Webhooks</button>
-            <button class="nav-btn" onclick="toggleBranding()" id="brandingToggle">Branding</button>
-            <button class="nav-btn" onclick="toggleHistory()" id="historyToggle">History</button>
-            <a class="nav-btn" href="#how-it-works">How it works</a>
-        </nav>
-    </header>
+    <div class="app-layout">
+        <aside class="sidebar">
+            <a href="/" class="brand">
+                <svg class="brand-mark" viewBox="0 0 28 28" fill="none">
+                    <rect x="3" y="7" width="16" height="14" rx="2" stroke="currentColor" stroke-width="1.8"/>
+                    <path d="M19 11l6-4v14l-6-4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                    <line x1="7" y1="14" x2="15" y2="14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+                <span>Clipper</span>
+            </a>
+            <nav>
+                <div class="nav-group-label">Tools</div>
+                <button type="button" class="nav-btn active" onclick="switchView('workspaceView', 'workspaceToggle', 'Workspace', 'Use a YouTube link or local video file to generate subbed clips automatically.')" id="workspaceToggle">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 20V10M18 20V4M6 20v-4"/></svg>
+                    Workspace
+                </button>
 
-    <main>
+                <div class="nav-group-label">Settings</div>
+                <button type="button" class="nav-btn" onclick="switchView('webhookSection', 'webhookToggle', 'Webhooks', 'Configure webhook endpoints for pipeline notifications.')" id="webhookToggle">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                    Webhooks
+                </button>
+                <button type="button" class="nav-btn" onclick="switchView('historySection', 'historyToggle', 'History', 'View past generated clips and operations.')" id="historyToggle">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                    History
+                </button>
+            </nav>
+            <div class="sidebar-footer">
+                <a class="nav-btn" href="#how-it-works">How it works</a>
+            </div>
+        </aside>
 
-        <section class="hero">
-            <p class="hero-label">AI-powered video clipping</p>
-            <h1>Clip the best moments<br>from <span class="text-accent">any video.</span></h1>
-            <p class="hero-sub">Paste a YouTube link. We find the viral hits, add subtitles, and package them — automatically.</p>
-        </section>
+        <main class="main-content">
 
+        <header class="page-header">
+            <div>
+                <h1>New Project</h1>
+                <p class="page-sub">Use a YouTube link or local video file to generate subbed clips automatically.</p>
+            </div>
+        </header>
+
+        <!-- Workspace View Wrapper -->
+        <div id="workspaceView" class="view-section">
         <!-- Workspace -->
-        <section class="workspace">
+        <section class="workspace" id="workspaceSection">
             <div class="url-bar">
-                <input type="url" id="videoUrl" placeholder="Paste a YouTube URL…" autocomplete="off" spellcheck="false" aria-label="YouTube video URL" />
+                <input type="url" id="videoUrl" placeholder="Paste a YouTube URL..." autocomplete="off" spellcheck="false" aria-label="YouTube video URL" />
+                <label class="source-file-btn" for="videoFile" id="videoFileBtn" title="Upload local video">Upload video</label>
+                <input type="file" id="videoFile" accept=".mp4,.mov,.mkv,.webm,.avi,.m4v,.mpg,.mpeg,.wmv" onchange="onLocalVideoSelected(this)" hidden />
+                <button type="button" class="source-file-clear hidden" id="clearVideoFileBtn" onclick="clearLocalVideo()" title="Clear selected video">✕</button>
                 <button id="clipBtn" onclick="startClipping()" aria-label="Start clipping">
                     <span>Clip it</span>
                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 8h10M9 4l4 4-4 4"/></svg>
                 </button>
             </div>
+            <p id="sourceModeHint" class="dim small source-mode-hint">Input source: YouTube URL or local video upload</p>
 
             <details class="settings-wrap" open>
                 <summary class="settings-toggle">Settings</summary>
@@ -172,42 +187,10 @@
                             <button class="color-reset" id="colorResetBtn" onclick="resetSubColor()" title="Reset to default">↺</button>
                         </div>
                     </div>
-                    <label class="field"><span>Funny edits</span>
-                        <select id="funnyEdit">
-                            <option value="off" selected>Off</option>
-                            <option value="subtle">Subtle</option>
-                            <option value="medium">Medium</option>
-                            <option value="heavy">Heavy</option>
-                        </select>
-                    </label>
                     <label class="field"><span>Credits</span>
                         <select id="creditsToggle">
                             <option value="on" selected>On</option>
                             <option value="off">Off</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Dead air skip</span>
-                        <select id="deadAirSkip">
-                            <option value="off" selected>Off</option>
-                            <option value="on">On</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Curiosity loop</span>
-                        <select id="curiosityLoop">
-                            <option value="off" selected>Off</option>
-                            <option value="on">On</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Jump cut</span>
-                        <select id="jumpCut">
-                            <option value="off" selected>Off</option>
-                            <option value="on">On</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Emoji subs</span>
-                        <select id="emojiSubs">
-                            <option value="off" selected>Off</option>
-                            <option value="on">On</option>
                         </select>
                     </label>
                     <div class="field watermark-field">
@@ -272,7 +255,7 @@
                     </div>
                     <div class="head-actions" style="gap:.5rem;display:flex;align-items:center">
                         <button class="btn ghost sm" onclick="addPrevChunk()">+ Add Line</button>
-                        <button class="btn solid" onclick="startRender()" id="renderBtn">🎬 Render All Clips</button>
+                        <button class="btn solid" onclick="startRender()" id="renderBtn">?? Render All Clips</button>
                     </div>
                 </div>
 
@@ -359,7 +342,7 @@
                         <div id="prevSubList" class="sprev-sub-list"></div>
                         <div class="sprev-footer">
                             <span class="dim small" id="prevStatus"></span>
-                            <button class="btn solid" onclick="startRender()">🎬 Render All Clips</button>
+                            <button class="btn solid" onclick="startRender()">?? Render All Clips</button>
                         </div>
                     </div>
                 </div>
@@ -412,8 +395,10 @@
             <div id="clipsGrid" class="clips-list"></div>
         </section>
 
+        </div>
+
         <!-- History -->
-        <section id="historySection" class="section-block hidden">
+        <section id="historySection" class="section-block view-section hidden">
             <div class="card-head" style="margin-bottom:.8rem">
                 <h2>History</h2>
                 <button class="btn ghost sm" onclick="clearHistory()">Clear</button>
@@ -421,102 +406,8 @@
             <div id="historyList" class="history-list"><p class="dim">No history yet.</p></div>
         </section>
 
-        <!-- Branding Kit -->
-        <section id="brandingSection" class="section-block hidden">
-            <div class="card">
-                <div class="card-head">
-                    <h2>🎨 Channel Branding Kit</h2>
-                    <button class="btn solid sm" onclick="saveBranding()">Save</button>
-                </div>
-                <p class="dim small" style="margin-bottom:.8rem">Set your channel identity — these settings will be auto-applied to new clips.</p>
-                <div class="settings-grid">
-                    <label class="field"><span>Channel name</span>
-                        <input type="text" id="brandChannelName" placeholder="@YourChannel" />
-                    </label>
-                    <div class="field color-field"><span>Accent color</span>
-                        <input type="color" id="brandAccentColor" value="#8b5cf6" />
-                    </div>
-                    <div class="field color-field"><span>Sub color</span>
-                        <input type="color" id="brandSubColor" value="#ffffff" />
-                    </div>
-                    <label class="field"><span>Default style</span>
-                        <select id="brandSubStyle">
-                            <option value="bold" selected>Bold Pop</option>
-                            <option value="minimal">Minimal</option>
-                            <option value="neon">Neon Glow</option>
-                            <option value="karaoke">Karaoke</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Default ratio</span>
-                        <select id="brandAspectRatio">
-                            <option value="9:16" selected>9:16</option>
-                            <option value="3:4">3:4</option>
-                            <option value="16:9">16:9</option>
-                            <option value="1:1">1:1</option>
-                        </select>
-                    </label>
-                    <label class="field"><span>Default crop</span>
-                        <select id="brandCropStyle">
-                            <option value="blur" selected>Blur BG</option>
-                            <option value="zoom_blur">Zoom</option>
-                            <option value="smart_crop">Smart</option>
-                        </select>
-                    </label>
-                </div>
-                <button class="btn ghost" onclick="applyBrandingToSettings()" style="margin-top:.6rem">Apply to current settings</button>
-            </div>
-        </section>
-
-        <!-- Trending -->
-        <section id="trendingSection" class="section-block hidden">
-            <div class="card">
-                <div class="card-head">
-                    <h2>🔥 Trending Now</h2>
-                    <div class="head-actions">
-                        <button class="btn ghost sm" onclick="analyzeViralPatterns()">🧠 Analyze Patterns</button>
-                        <button class="btn ghost sm" onclick="loadTrending()">Refresh</button>
-                    </div>
-                </div>
-                <div id="trendingGrid" class="trending-list"></div>
-            </div>
-        </section>
-
-        <!-- Viral Pattern Analyzer (#103) -->
-        <section id="viralSection" class="section-block hidden">
-            <div class="card">
-                <div class="card-head">
-                    <h2>🧠 Viral Pattern Analyzer</h2>
-                    <button class="btn solid sm" onclick="analyzeViralPatterns()">Analyze Trending</button>
-                </div>
-                <p class="dim small" style="margin-bottom:.8rem">AI analyzes trending videos to extract patterns, hooks, and actionable insights.</p>
-                <div id="viralLoading" class="hidden"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Analyzing viral patterns…</p></div>
-                <div id="viralResults"></div>
-            </div>
-        </section>
-
-        <!-- Niche Gap Finder (#102) -->
-        <section id="nicheSection" class="section-block hidden">
-            <div class="card">
-                <div class="card-head">
-                    <h2>🔍 Niche Gap Finder</h2>
-                    <button class="btn solid sm" onclick="findNicheGaps()">Find Gaps</button>
-                </div>
-                <p class="dim small" style="margin-bottom:.8rem">AI finds untapped content opportunities in your niche.</p>
-                <div class="settings-grid" style="margin-bottom:1rem">
-                    <label class="field"><span>Niche / Topic</span>
-                        <input type="text" id="nicheInput" placeholder="e.g. VTuber clips, tech reviews, cooking…" />
-                    </label>
-                    <label class="field"><span>Competitors (optional)</span>
-                        <input type="text" id="nicheCompetitors" placeholder="e.g. @Channel1, @Channel2" />
-                    </label>
-                </div>
-                <div id="nicheLoading" class="hidden"><div class="spinner" style="margin:1rem auto"></div><p class="dim" style="text-align:center">Analyzing niche gaps…</p></div>
-                <div id="nicheResults"></div>
-            </div>
-        </section>
-
         <!-- Webhook Notifications (#105) -->
-        <section id="webhookSection" class="section-block hidden">
+        <section id="webhookSection" class="section-block view-section hidden">
             <div class="card">
                 <div class="card-head">
                     <h2>🔔 Webhook Notifications</h2>
@@ -558,7 +449,9 @@
             </ol>
         </section>
     </main>
+    </div>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=20260331d"></script>
 </body>
 </html>
+
