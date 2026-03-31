@@ -1,59 +1,38 @@
 # AI Clipper
 
-AI Clipper is a local Flask + vanilla JS app that turns long YouTube videos into short, social-ready clips.
+AI Clipper adalah aplikasi web lokal untuk mengubah video panjang menjadi beberapa short clip menggunakan pipeline AI. Aplikasi ini mendukung input YouTube maupun upload file lokal, proses seleksi momen otomatis, editor subtitle, serta rendering akhir dengan watermark, crop style, dan opsi kreatif tambahan.
 
-It uses:
-- Gemini for moment selection and growth analysis
-- yt-dlp for metadata + downloads
-- WhisperX / Faster-Whisper for precise subtitle timing
-- ffmpeg for clipping, subtitles, aspect conversion, thumbnails, and post-processing
+## Ringkasan Stack
 
-## What You Can Do
+- Backend API: Flask
+- Frontend: Vanilla JavaScript (disajikan langsung oleh Flask)
+- AI model: Google Gemini (analisis clip, recap, niche gap, viral pattern)
+- Video retrieval: yt-dlp
+- Transkripsi: WhisperX atau Faster-Whisper
+- Media processing: ffmpeg/ffprobe
 
-- Analyze a YouTube URL and get AI-suggested clip moments with viral scoring.
-- Review suggestions before processing.
-- Preview and edit subtitle chunks (text, timing, speaker) before final render.
-- Render clips in multiple aspect ratios: `9:16`, `3:4`, `16:9`, `1:1`.
-- Choose subtitle style (`bold`, `minimal`, `neon`, `karaoke`, `none`) and colors.
-- Translate subtitles to supported languages (or keep original).
-- Use speaker color mapping for multi-speaker subtitles.
-- Upload watermark logo and optional source credits overlay.
-- Apply post-processing modes: jump cuts, dead-air skipping, curiosity loop, funny edits.
-- Generate thumbnails + A/B thumbnail variants.
-- Generate SEO text files for each clip (titles, captions, tags, posting notes).
-- Re-trim completed clips in UI and re-render single-clip subtitle edits.
-- Download clips individually or as ZIP.
-- Persist job history and restore completed jobs.
-- Configure webhooks (Discord, Telegram, custom endpoint) for pipeline notifications.
-- Use AI growth helpers: smart recap, niche gap analysis, viral pattern analysis.
+## Fitur Utama
 
-## Architecture
+- Generate clip dari URL YouTube (`/api/clip`) atau upload lokal (`/api/clip/upload`).
+- Preview saran clip dari AI sebelum proses lanjut.
+- Subtitle preview per clip sebelum render final.
+- Edit subtitle final per clip setelah render.
+- Pilihan rasio output: `9:16`, `3:4`, `16:9`, `1:1`.
+- Pilihan style subtitle, warna subtitle, dan speaker color mapping.
+- Watermark upload/remove/preview.
+- Re-trim clip hasil tanpa mengulang seluruh job.
+- Thumbnail variants dan pemilihan thumbnail aktif.
+- Download clip satuan atau ZIP semua clip.
+- Job history dan experiment log untuk kebutuhan skripsi.
 
-- Backend: `backend/app.py`
-	- Serves API and static frontend
-	- Handles async job lifecycle via background threads
-	- Stores jobs in memory and persists completed jobs to disk
-- Frontend: `frontend/index.html`, `frontend/app.js`, `frontend/style.css`
-	- Single-page workflow UI
-	- Polls job status and drives preview/edit/render stages
+## Prasyarat Sistem
 
-### Processing Stages
+- Python 3.10+ (direkomendasikan 3.11/3.12).
+- `ffmpeg` dan `ffprobe` tersedia di PATH.
+- API key Gemini valid pada `.env`.
+- Untuk akselerasi GPU: NVIDIA driver + CUDA-compatible PyTorch.
 
-1. `POST /api/clip` creates a job and starts transcript + AI analysis.
-2. Job enters `preview` with clip suggestions.
-3. `POST /api/job/<job_id>/confirm` stores settings and starts download/transcription.
-4. Job enters `subtitle_preview` with editable chunks.
-5. `POST /api/job/<job_id>/render` finalizes subtitles and renders clips.
-6. Job enters `complete`, thumbnails/SEO are generated, and history is updated.
-
-## Requirements
-
-- Python `3.10+`
-- ffmpeg + ffprobe available in `PATH`
-- Gemini API key
-- Windows users with NVIDIA GPU: CUDA-compatible PyTorch strongly recommended
-
-Quick checks:
+Cek cepat di Windows PowerShell:
 
 ```powershell
 python --version
@@ -61,218 +40,263 @@ ffmpeg -version
 ffprobe -version
 ```
 
-## Setup
+## Struktur Folder
 
-### Skripsi Quick Start (One Command)
+```text
+ai-clipper/
+|-- backend/
+|   |-- app.py
+|   |-- branding.json
+|   |-- webhook_config.json
+|   |-- clips/
+|   |-- downloads/
+|   `-- watermarks/
+|-- frontend/
+|   |-- app.js
+|   |-- index.html
+|   `-- style.css
+|-- docs/
+|   `-- skripsi-technical-reference.md
+|-- requirements.txt
+|-- setup-gpu.bat
+|-- thesis-quickstart.ps1
+`-- README.md
+```
 
-For a reproducible Windows run, use:
+## Konfigurasi Environment
+
+Gunakan template:
+
+```powershell
+copy .env.example .env
+```
+
+Isi minimal pada `.env`:
+
+```env
+GEMINI_API_KEY=your-gemini-key-here
+WHISPER_MODEL=medium
+FASTER_WHISPER_MODEL=large-v3
+WHISPER_LANGUAGE=auto
+```
+
+Catatan:
+
+- `GEMINI_API_KEY` mendukung multi-key dipisah koma. Backend melakukan rotasi key secara round-robin.
+- `WHISPER_LANGUAGE=auto` berarti deteksi bahasa otomatis.
+
+## Instalasi Cepat (Windows)
+
+### Opsi 1 - Quickstart Skripsi
 
 ```powershell
 cd C:\Coder\ai-clipper
 .\thesis-quickstart.ps1
 ```
 
-Optional flags:
+Opsi tambahan:
 
 ```powershell
 .\thesis-quickstart.ps1 -Gpu
 .\thesis-quickstart.ps1 -SkipInstall
 ```
 
-This command path standardizes environment creation, dependency install, `.env` bootstrap, and backend startup.
+### Opsi 2 - Setup GPU Otomatis
 
-### Option A: Standard setup
+```powershell
+cd C:\Coder\ai-clipper
+.\setup-gpu.bat
+```
+
+Script ini membuat `venv`, install PyTorch CUDA, install `requirements.txt`, lalu verifikasi CUDA.
+
+### Opsi 3 - Manual
 
 ```powershell
 cd C:\Coder\ai-clipper
 python -m venv venv
 venv\Scripts\activate
+python -m pip install --upgrade pip
+
+# Install PyTorch CUDA dulu (contoh cu121)
+pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+
+# Lanjut dependency aplikasi
 pip install -r requirements.txt
+
 copy .env.example .env
 ```
 
-Then edit `.env` and set:
-
-```env
-GEMINI_API_KEY=your_key_here
-```
-
-### Option B: GPU-oriented setup (Windows)
-
-Run:
-
-```powershell
-setup-gpu.bat
-```
-
-This script:
-- creates/activates `venv`
-- installs CUDA PyTorch first
-- installs requirements
-- verifies CUDA
-
-## Run
+## Menjalankan Aplikasi
 
 ```powershell
 cd C:\Coder\ai-clipper\backend
-python app.py
+..\venv\Scripts\python.exe app.py
 ```
 
-Open: `http://localhost:5000`
+Server jalan di:
 
-## Configuration
+- `http://localhost:5000`
 
-Environment values are loaded from `.env`.
+Frontend tidak perlu `npm install`; file statis disajikan langsung oleh Flask.
 
-| Variable | Description | Default |
-| --- | --- | --- |
-| `GEMINI_API_KEY` | One or multiple Gemini keys (comma-separated) | required |
-| `WHISPER_MODEL` | WhisperX model size | `medium` |
-| `FASTER_WHISPER_MODEL` | Faster-Whisper model size | `large-v3` |
-| `WHISPER_LANGUAGE` | Force language code for transcription | auto |
+## Alur Proses Job
 
-Notes:
-- Multiple Gemini keys are rotated round-robin to spread quota.
-- Subtitle source language and output subtitle language are separate UI controls.
+1. Buat job via `POST /api/clip` (YouTube) atau `POST /api/clip/upload` (file lokal).
+2. Poll status via `GET /api/job/<job_id>` sampai status `preview`.
+3. Kirim pilihan clip ke `POST /api/job/<job_id>/confirm`.
+4. Ambil subtitle editor payload via `GET /api/job/<job_id>/subtitle_preview`.
+5. Kirim hasil edit subtitle ke `POST /api/job/<job_id>/render`.
+6. Poll `GET /api/job/<job_id>` sampai status `complete`.
+7. Download hasil via endpoint clip individual atau ZIP.
 
-## Data and Persistence
+## State Job yang Dipakai Backend
 
-When running from `backend/`, generated data lives under:
+| Status | Arti |
+|---|---|
+| `queued` | Job sudah dibuat, menunggu proses thread. |
+| `analyzing` | Analisis awal/transkrip/saran clip sedang berjalan. |
+| `preview` | Saran clip siap dipilih user. |
+| `downloading` | Fase persiapan clip setelah konfirmasi. |
+| `subtitle_preview` | Data subtitle siap ditinjau/edit sebelum render final. |
+| `clipping` | Rendering final clip sedang berjalan. |
+| `complete` | Semua clip selesai dan siap diunduh/edit lanjutan. |
+| `error` | Proses gagal, cek log backend. |
 
-- `backend/clips/<job_id>/`
-- `backend/downloads/`
-- `backend/watermarks/`
-- `backend/jobs_history.json`
-- `backend/experiment_runs.jsonl`
+## Request Payload Penting
 
-Completed job metadata is persisted to `backend/clips/<job_id>/job_data.json`.
-The app can restore these jobs after restart.
+### `POST /api/clip` (YouTube)
 
-### Experiment Logging (for thesis results)
+```json
+{
+	"url": "https://www.youtube.com/watch?v=...",
+	"num_clips": 5,
+	"clip_duration": "30-90",
+	"custom_prompt": "",
+	"source_lang": "auto",
+	"speech_model": "whisperx"
+}
+```
 
-Each completed/failed pipeline run is automatically logged to `backend/experiment_runs.jsonl` with:
+### `POST /api/clip/upload` (multipart)
 
-- input setup (`num_clips`, duration preset, source type, style settings)
-- execution summary (elapsed seconds, selected clip count, rendered clip count)
-- final outcome (`completed`, `failed_in_analyze`, `failed_in_prepare`, `failed_in_render`)
-- captured error text (if any)
+Field yang dipakai backend:
 
-Useful endpoints:
+- `file` (video upload)
+- `num_clips`
+- `clip_duration`
+- `custom_prompt`
+- `source_lang`
+- `speech_model` (default local upload: `faster_whisper`)
 
-- `GET /api/experiments?limit=200` - JSON run logs (newest first)
-- `GET /api/experiments/export.csv` - CSV export for thesis tables/appendix
+Batas upload video lokal: 2 GB.
+Ekstensi yang diizinkan: `.mp4`, `.mov`, `.mkv`, `.webm`, `.avi`, `.m4v`, `.mpg`, `.mpeg`, `.wmv`.
 
-## API Summary
+### `POST /api/job/<job_id>/confirm`
 
-### Job lifecycle
+Contoh field utama:
 
-- `POST /api/clip` - create analysis job
-- `GET /api/job/<job_id>` - poll job status
-- `POST /api/job/<job_id>/confirm` - confirm selected suggestions + settings
-- `GET /api/job/<job_id>/subtitle_preview` - fetch editable subtitle chunks
-- `POST /api/job/<job_id>/render` - render final clips
+```json
+{
+	"selected_ids": [1, 2, 3],
+	"sub_style": "bold",
+	"aspect_ratio": "9:16",
+	"sub_language": "original",
+	"source_lang": "auto",
+	"speech_model": "whisperx",
+	"watermark": false,
+	"crop_style": "blur",
+	"speaker_detect": false,
+	"funny_edit": "off",
+	"sub_color": "#FFFFFF",
+	"credits": true,
+	"dead_air_skip": false,
+	"curiosity_loop": false,
+	"jump_cut": false,
+	"emoji_subtitles": false
+}
+```
 
-### Clip operations
+### `POST /api/job/<job_id>/render`
 
-- `POST /api/job/<job_id>/trim` - re-trim completed clip
-- `GET /api/job/<job_id>/clip/<clip_index>/subtitles`
-- `POST /api/job/<job_id>/clip/<clip_index>/subtitles`
-- `GET /api/clip/<job_id>/<filename>`
-- `GET /api/clip/<job_id>/<filename>/preview`
-- `GET /api/download-all/<job_id>`
+Backend menerima style override + subtitle chunks final per clip:
 
-### Assets
+```json
+{
+	"sub_style": "bold",
+	"sub_color": "#FFFFFF",
+	"stroke_color": "#000000",
+	"speaker_colors": {
+		"Speaker 1": "#00ffff"
+	},
+	"clips": [
+		{
+			"clip_index": 1,
+			"chunks": [
+				{"start": 0.2, "end": 1.7, "text": "Contoh subtitle", "speaker": "Speaker 1"}
+			]
+		}
+	]
+}
+```
 
-- `POST /api/watermark`
-- `DELETE /api/watermark`
-- `GET /api/watermark`
-- `GET /api/watermark/preview`
-- `GET /api/clip/<job_id>/<filename>/thumbnail`
-- `GET /api/job/<job_id>/clip/<clip_index>/thumbnails`
-- `POST /api/job/<job_id>/clip/<clip_index>/select-thumbnail`
-- `GET /api/clip/<job_id>/thumb/<filename>`
-- `GET /api/clip/<job_id>/<filename>/seo`
+## Endpoint API Ringkas
 
-### Metadata and tools
+| Method | Endpoint | Fungsi |
+|---|---|---|
+| `GET` | `/` | Serve frontend single-page app. |
+| `POST` | `/api/clip` | Buat job dari URL YouTube. |
+| `POST` | `/api/clip/upload` | Buat job dari upload video lokal. |
+| `GET` | `/api/job/<job_id>` | Poll status job. |
+| `POST` | `/api/job/<job_id>/confirm` | Konfirmasi clip terpilih + setting render. |
+| `GET` | `/api/job/<job_id>/subtitle_preview` | Ambil subtitle chunks pra-render. |
+| `POST` | `/api/job/<job_id>/render` | Mulai render final berdasarkan subtitle editor. |
+| `POST` | `/api/job/<job_id>/trim` | Re-trim clip hasil. |
+| `GET` | `/api/job/<job_id>/clip/<clip_index>/subtitles` | Ambil subtitle edit per clip hasil. |
+| `POST` | `/api/job/<job_id>/clip/<clip_index>/subtitles` | Simpan subtitle edit per clip hasil. |
+| `GET` | `/api/download-all/<job_id>` | Download ZIP semua clip. |
+| `GET` | `/api/history` | Ambil histori job persisted. |
+| `DELETE` | `/api/history` | Hapus histori job. |
+| `GET` | `/api/experiments` | Ambil log eksperimen. |
+| `GET` | `/api/experiments/export.csv` | Export log eksperimen ke CSV. |
+| `POST` | `/api/watermark` | Upload watermark aktif. |
+| `DELETE` | `/api/watermark` | Hapus watermark aktif. |
+| `GET` | `/api/watermark` | Cek status watermark. |
+| `GET` | `/api/watermark/preview` | Preview watermark aktif. |
+| `GET` | `/api/trending` | Ambil daftar video trending per region. |
+| `POST` | `/api/job/<job_id>/recap` | Generate smart recap dari transcript job. |
+| `POST` | `/api/niche-gaps` | Analisis niche gap berbasis AI. |
+| `POST` | `/api/viral-patterns` | Analisis pola viral dari trending feed. |
 
-- `GET /api/history`
-- `DELETE /api/history`
-- `GET /api/experiments`
-- `GET /api/experiments/export.csv`
-- `GET /api/subtitle-styles`
-- `GET /api/subtitle-languages`
-- `GET /api/trending`
-- `GET /api/branding`
-- `POST /api/branding`
-- `GET /api/webhooks`
-- `POST /api/webhooks`
-- `POST /api/webhooks/test`
-- `POST /api/job/<job_id>/recap`
-- `POST /api/niche-gaps`
-- `POST /api/viral-patterns`
+## Lokasi Data Hasil
 
-## Frontend Workflow
-
-1. Paste YouTube URL.
-2. Choose clip count/duration and style settings.
-3. Start analysis.
-4. Select suggested clips.
-5. Review/edit subtitle chunks in subtitle preview.
-6. Render clips.
-7. Copy SEO text, choose thumbnail variants, download/share.
-
-## Thesis Technical Reference
-
-One-page architecture and endpoint mapping is provided in:
-
-- `docs/skripsi-technical-reference.md`
-
-Use it for writing Bab 3/Bab 4 (flow explanation, API mapping, and evaluation protocol).
-
-## Security Notes
-
-- Do not commit real API keys, webhook URLs, or bot tokens.
-- Rotate any key/token that was ever committed or shared.
-- Keep `.env` and webhook credentials private.
+- Video sementara: `backend/downloads/`.
+- Hasil clip per job: `backend/clips/<job_id>/`.
+- History job: `backend/jobs_history.json`.
+- Log eksperimen: `backend/experiment_runs.jsonl`.
+- Konfigurasi branding: `backend/branding.json`.
+- Konfigurasi webhook: `backend/webhook_config.json`.
 
 ## Troubleshooting
 
-- `No GEMINI_API_KEY set`:
-	- Add `GEMINI_API_KEY` in `.env`.
-- YouTube download issues / bot detection:
-	- Retry with a different video/link and ensure connection is stable.
-- Slow or missing word timestamps:
-	- Switch speech model (`WhisperX` vs `Faster-Whisper`) in UI.
-	- Reduce model size if GPU memory is limited.
-- ffmpeg errors:
-	- Verify `ffmpeg` and `ffprobe` commands are available in terminal.
-- CUDA OOM on RTX 3050 4GB:
-	- Prefer medium-size model settings and close other GPU-heavy apps.
+- Error `No GEMINI_API_KEY set in .env`:
+	pastikan `.env` ada dan key valid.
+- `ffmpeg`/`ffprobe` tidak dikenali:
+	tambahkan folder binary ffmpeg ke PATH.
+- CUDA tidak terdeteksi:
+	cek driver NVIDIA, lalu ulang install PyTorch dengan index CUDA yang benar.
+- Gagal ambil YouTube data:
+	update `yt-dlp`, cek koneksi, dan coba ulang beberapa menit lagi.
+- Upload gagal:
+	pastikan format video didukung dan ukuran file <= 2 GB.
 
-## Project Structure
+## Referensi Teknis Tambahan
 
-```text
-ai-clipper/
-├── backend/
-│   ├── app.py
-│   ├── branding.json
-│   ├── webhook_config.json
-│   ├── clips/
-│   ├── downloads/
-│   └── watermarks/
-├── frontend/
-│   ├── index.html
-│   ├── app.js
-│   └── style.css
-├── requirements.txt
-├── setup-gpu.bat
-├── script.ps1
-├── thesis-quickstart.ps1
-├── docs/
-│   └── skripsi-technical-reference.md
-└── README.md
-```
+Dokumen pendukung ada di:
 
-## License
+- `docs/skripsi-technical-reference.md`
 
-MIT
+## Catatan Keamanan
+
+- Jangan commit `.env` dengan key asli.
+- Jangan expose endpoint backend ini langsung ke internet tanpa hardening tambahan.
